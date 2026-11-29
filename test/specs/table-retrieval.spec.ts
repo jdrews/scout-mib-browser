@@ -57,6 +57,41 @@ describe("Table retrieval (Get Table)", () => {
     const headerText = (await (await $("thead").getText())) ?? "";
     expect(headerText).toContain("ifIndex");
     expect(headerText).toContain("ifDescr");
+
+    // The index renders once: the pinned index column carries the key, so the
+    // same object must not also appear as a data column (launch-beta/29).
+    const indexHeaders = await browser.execute(() => {
+      const ths = Array.from(
+        document.querySelectorAll("[data-testid='grid-table'] thead th"),
+      ) as HTMLElement[];
+      return {
+        pinned: ths
+          .filter((t) => (t.getAttribute("data-grid-col") ?? "").startsWith("idx:"))
+          .map((t) => (t.textContent ?? "").trim()),
+        asDataColumn: ths.filter(
+          (t) => t.getAttribute("data-grid-col") === "1.3.6.1.2.1.2.2.1.1",
+        ).length,
+      };
+    });
+    expect(indexHeaders.pinned).toEqual(["ifIndex"]);
+    expect(indexHeaders.asDataColumn).toBe(0);
+
+    // The Columns… panel follows the grid: ifIndex is pinned, not selectable,
+    // so the panel lists 21 of the 22 fetched columns (plus its master row).
+    await (await $("[data-testid='columns-btn']")).click();
+    const panel = await browser.execute(() => {
+      const labels = Array.from(
+        document.querySelectorAll("[data-testid='columns-panel'] label"),
+      ) as HTMLElement[];
+      const columns = labels.filter((l) => !(l.textContent ?? "").includes("All columns"));
+      return {
+        count: columns.length,
+        ifIndex: columns.filter((l) => (l.textContent ?? "").includes("ifIndex")).length,
+      };
+    });
+    expect(panel.count).toBe(IF_TABLE_COLS - 1);
+    expect(panel.ifIndex).toBe(0);
+    await (await $("[data-testid='columns-btn']")).click();
   });
 
   it("grid footer reports the true row count", async () => {

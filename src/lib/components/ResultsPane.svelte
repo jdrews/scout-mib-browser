@@ -460,13 +460,30 @@
   let selectedColumns = $state<string[]>([]);
 
   /** The full column set for the selection panel: metadata columns when
-   *  available, else whatever the last run fetched. */
+   *  available, else whatever the last run fetched. Once the engine decoded
+   *  the row suffixes, the index components render as their own pinned
+   *  columns, so they leave the selectable data set along with the grid: the
+   *  panel's count and the rendered header are one truth (launch-beta/29). */
   let allSelectableColumns = $derived(
-    tableInfo && tableInfo.columnOids.length > 0 ? tableInfo.columnOids : gridColumns,
+    (tableInfo && tableInfo.columnOids.length > 0 ? tableInfo.columnOids : gridColumns).filter(
+      (c) => !hasDecodedIndexes || !isIndexColumn(c),
+    ),
   );
 
-  // What actually renders: fetched columns ∩ selected columns.
-  let visibleGridColumns = $derived(gridColumns.filter((c) => selectedColumns.includes(c)));
+  /** The selection as the grid applies it. The stored selection is the run's
+   *  fetched set (and persisted per table), so it can name an index component;
+   *  once the pinned column carries that component it is not a data column
+   *  any more (launch-beta/29). Everything that renders or counts uses this, so
+   *  the panel's master checkbox agrees with the header. */
+  let selection = $derived(
+    selectedColumns.filter((c) => !hasDecodedIndexes || !isIndexColumn(c)),
+  );
+
+  // What actually renders: fetched columns ∩ the applied selection. Without
+  // the index filter the row repeats its own key: `1 | ifIndex 1 | ifDescr …`.
+  // With the raw instance fallback (no decoded indexes) the data column is the
+  // only place the value appears, so it stays.
+  let visibleGridColumns = $derived(gridColumns.filter((c) => selection.includes(c)));
 
   function isIndexColumn(oid: string): boolean {
     return gridIndexCols.some((c) => c.oid === oid);
@@ -488,13 +505,12 @@
   let selectAllInput: HTMLInputElement | null = $state(null);
   function setAllColumns() {
     const total = allSelectableColumns.length;
-    selectedColumns =
-      selectedColumns.length === total && total > 0 ? [] : [...allSelectableColumns];
+    selectedColumns = selection.length === total && total > 0 ? [] : [...allSelectableColumns];
     if (tableResult) saveColumnSelection(tableResult.table_oid, selectedColumns);
   }
   $effect(() => {
     const total = allSelectableColumns.length;
-    const sel = selectedColumns.length;
+    const sel = selection.length;
     if (selectAllInput) selectAllInput.indeterminate = sel > 0 && sel < total;
   });
 
@@ -988,12 +1004,12 @@
       <div data-testid="columns-panel" class="px-4 py-2 border-b border-base-300 bg-base-100 max-h-60 overflow-y-auto">
         <p class="text-xs text-base-content/60 mb-1">Display columns — changes apply immediately.</p>
         <label title="Select or clear every column" class="flex items-center gap-2 py-1.5 mb-2 border-b border-base-300 cursor-pointer select-none">
-          <input type="checkbox" bind:this={selectAllInput} data-testid="select-all-cols" checked={selectedColumns.length === allSelectableColumns.length && allSelectableColumns.length > 0} onchange={() => setAllColumns()} class="scale-125" />
+          <input type="checkbox" bind:this={selectAllInput} data-testid="select-all-cols" checked={selection.length === allSelectableColumns.length && allSelectableColumns.length > 0} onchange={() => setAllColumns()} class="scale-125" />
           <span class="text-sm font-semibold">All columns</span>
         </label>
         {#each allSelectableColumns as col (col)}
           <label class="flex items-center gap-2 text-sm py-0.5 cursor-pointer">
-            <input type="checkbox" checked={selectedColumns.includes(col)} onchange={() => toggleColumn(col)} />
+            <input type="checkbox" checked={selection.includes(col)} onchange={() => toggleColumn(col)} />
             <span>{columnName(col)}</span>
             {#if isIndexColumn(col)}<span class="badge badge-xs badge-outline">index</span>{/if}
           </label>
