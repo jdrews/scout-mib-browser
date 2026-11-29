@@ -55,6 +55,37 @@ async function rowHasPencil(needle: string): Promise<boolean> {
   }, needle);
 }
 
+/** Normalized text of the type cell (third child) of the first row whose text
+ *  contains `needle`; null when no row matches. */
+async function rowType(needle: string): Promise<string | null> {
+  return await browser.execute((t: string) => {
+    const norm = (s: string | null) => (s ?? "").replace(/\s+/g, " ").trim();
+    const rows = Array.from(document.querySelectorAll("[data-testid='result-row']"));
+    const row = rows.find((r) => norm(r.textContent).includes(t));
+    if (!row) return null;
+    const cell = row.children[2] as HTMLElement | undefined;
+    return cell ? norm(cell.textContent) : null;
+  }, needle);
+}
+
+/** Clicks the Re-read button on the first row containing `needle`. */
+async function clickRereadOnRow(needle: string): Promise<void> {
+  const found = await browser.execute((t: string) => {
+    const norm = (s: string | null) => (s ?? "").replace(/\s+/g, " ").trim();
+    const rows = Array.from(document.querySelectorAll("[data-testid='result-row']"));
+    for (const r of rows) {
+      r.querySelector("[data-testid='row-reread-btn']")?.removeAttribute("data-e2e-target");
+    }
+    const row = rows.find((r) => norm(r.textContent).includes(t));
+    const btn = row?.querySelector("[data-testid='row-reread-btn']");
+    if (!btn) return false;
+    btn.setAttribute("data-e2e-target", "1");
+    return true;
+  }, needle);
+  if (!found) throw new Error(`Re-read button not found on row "${needle}"`);
+  await (await $("[data-testid='row-reread-btn'][data-e2e-target='1']")).click();
+}
+
 /** Clicks the Set pencil on the first row containing `needle`. */
 async function clickPencilOnRow(needle: string): Promise<void> {
   const found = await browser.execute((t: string) => {
@@ -172,8 +203,8 @@ describe("SNMP Set (set-capable agent)", () => {
     await (await $("[data-testid='set-octet-input']")).setValue("updated");
     await (await $("[data-testid='set-submit']")).click();
 
-    const done = await waitForStatus(/^Set complete: /);
-    expect(done).toBe('Set complete: synthSetName = "updated"');
+    const done = await waitForStatus(/^Set accepted: /);
+    expect(done).toBe('Set accepted: synthSetName = "updated" (agent echo)');
 
     // The dialog closes and the row updates in place; siblings are preserved.
     await dialogClosed();
@@ -200,8 +231,8 @@ describe("SNMP Set (set-capable agent)", () => {
     await selectValue("[data-testid='set-enum-select']", "2");
     await (await $("[data-testid='set-submit']")).click();
 
-    const done = await waitForStatus(/^Set complete: /);
-    expect(done).toBe("Set complete: synthSetMode = 2");
+    const done = await waitForStatus(/^Set accepted: /);
+    expect(done).toBe("Set accepted: synthSetMode = 2 (agent echo)");
     expect(await rowValue("synthSetMode.0")).toBe("2");
   });
 
@@ -266,9 +297,9 @@ describe("SNMP Set (set-capable agent)", () => {
 
     await input.setValue("5");
     await (await $("[data-testid='set-submit']")).click();
-    const done = await waitForStatus(/^Set complete: /);
+    const done = await waitForStatus(/^Set accepted: /);
     // Pencil entry names the target by the row's display name (instance OID form).
-    expect(done).toBe("Set complete: synthSetGuarded.0 = 5");
+    expect(done).toBe("Set accepted: synthSetGuarded.0 = 5 (agent echo)");
 
     // The merge updates the row in place; sibling rows are untouched.
     expect(await rowCount()).toBe(5);
@@ -298,9 +329,33 @@ describe("SNMP Set (set-capable agent)", () => {
 
     await input.setValue("6");
     await (await $("[data-testid='set-submit']")).click();
-    const done = await waitForStatus(/^Set complete: /);
-    expect(done).toBe("Set complete: synthSetGuarded.0 = 6");
+    const done = await waitForStatus(/^Set accepted: /);
+    expect(done).toBe("Set accepted: synthSetGuarded.0 = 6 (agent echo)");
     expect(await rowValue("synthSetGuarded.0")).toBe("6");
+  });
+
+  it("Set row says it is the agent's echo; Re-read replaces it with a read", async () => {
+    // The row above holds the agent's Set response, not a value read back from
+    // the device: agents normalize what they echo and some drop the write
+    // after answering noError, so the Type column names what it is
+    // (launch-beta/33).
+    expect(await rowType("synthSetGuarded.0")).toBe("set (echo)");
+
+    // Re-read is a one-OID Get merged in place. The sim persisted the write, so
+    // the value is unchanged; what changes is the provenance. The marker
+    // clears and the Type column reports the SMI type again.
+    await clickRereadOnRow("synthSetGuarded.0");
+    const read = await waitForStatus(/^Re-read /);
+    expect(read).toBe("Re-read synthSetGuarded.0 = 6");
+    expect(await rowType("synthSetGuarded.0")).toBe("INTEGER");
+    expect(await rowValue("synthSetGuarded.0")).toBe("6");
+
+    // In place: the rest of the Result Set is untouched, each row keeping its
+    // own provenance. The earlier Set is still an echo, a row that was never
+    // Set shows its type.
+    expect(await rowCount()).toBe(5);
+    expect(await rowType("synthSetName.0")).toBe("set (echo)");
+    expect(await rowType("synthSetReadOnly.0")).toBe("INTEGER");
   });
 
   it("value-cell context menu: Set value… on writable, Hex View only on read-only bytes, none on read-only scalars", async () => {

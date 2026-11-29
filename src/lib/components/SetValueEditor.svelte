@@ -324,7 +324,11 @@
         : { oid: target.oid, value: payload.snmpValue };
       mergeSetIntoResultSet(target.oid, binding.value, binding.warning, result);
       markConnected();
-      S.statusText = `Set complete: ${target.name ?? target.oid} = ${valueDisplay(binding.value)}`;
+      // The answer is the agent's echo of what we wrote, not a read of the
+      // device: real agents normalize the value, and some accept a write they
+      // then ignore (launch-beta/33). The row carries the same marker and a
+      // Re-read action.
+      S.statusText = `Set accepted: ${target.name ?? target.oid} = ${valueDisplay(binding.value)} (agent echo)`;
       onClose();
     } catch (err) {
       console.error("SNMP Set failed:", err);

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ArrowDown, ArrowUp, Binary, Pencil, Trash2, TriangleAlert, X } from "lucide-svelte";
+  import { ArrowDown, ArrowUp, Binary, Pencil, RotateCw, Trash2, TriangleAlert, X } from "lucide-svelte";
   import { S, clearResults, requestTreeReveal } from "$lib/stores.svelte";
   import type { VariableBinding, SnmpValue, ResultSet, TreeNode, TableResult, TableRowData, TableCell, TableIndexColumn, ResultRow, MibNodeDetails } from "$lib/types";
   import { hexDumpLines, interpretBytes, interpretationLabel, asn1TypeCodeText, cappedDump } from "$lib/hexdump";
@@ -160,6 +160,7 @@
       type: typeLabel(b.value),
       value: exportMod.valueDisplay(b.value),
       warning: !!b.warning,
+      setEcho: !!b.setEcho,
       snmpValue: b.value,
     };
   }
@@ -280,6 +281,14 @@
 
   function openHexView(oid: string, displayName: string, value: SnmpValue) {
     S.hexViewTarget = { oid, displayName, value };
+  }
+
+  // A Set row carries the agent's echo. Re-reading is TargetBar's job (it
+  // owns the target config and the connection marking), so the row raises a
+  // request and the seq makes repeated reads of the same OID distinct.
+  let rereadSeq = 0;
+  function requestReread(oid: string, name: string) {
+    S.rereadRequest = { oid, name, seq: ++rereadSeq };
   }
 
   // ── Writability resolution (Set affordances) ───────────────────────────────
@@ -1115,7 +1124,10 @@
                                columns wrap, clamped to three lines until clicked. -->
                           <span
                             data-value-clamp-target={key}
-                            class="min-w-0 {gridColWidths[colOid] ? 'block break-all flex-1' : ''}{gridColWidths[colOid] && !expandedCells.has(key) ? ' value-clamp' : ''}"
+                            class="min-w-0 {gridColWidths[colOid] ? 'block break-all flex-1' : ''}{gridColWidths[colOid] && !expandedCells.has(key) ? ' value-clamp' : ''}{cell.value.setEcho ? ' text-warning' : ''}"
+                            title={cell.value.setEcho
+                              ? "The agent's Set echo. Not read back from the device."
+                              : undefined}
                             onclick={() => onGridValueClick(row.instance_id, colOid)}
                           >{exportMod.valueDisplay(cell.value.value)}</span>
                         {:else}
@@ -1123,6 +1135,15 @@
                         {/if}
                         {#if cell.value}
                           {@const cellValue = cell.value}
+                          {#if cellValue.setEcho}
+                            <button
+                              data-testid="grid-reread-btn"
+                              aria-label="Re-read {columnName(colOid)}.{row.instance_id} from the device"
+                              class="btn btn-ghost btn-xs shrink-0 -my-1"
+                              title="Re-read the value from the device"
+                              onclick={(e) => { e.stopPropagation(); requestReread(`${colOid}.${row.instance_id}`, `${columnName(colOid)}.${row.instance_id}`); }}
+                            ><RotateCw class="w-4 h-4" /></button>
+                          {/if}
                           {#if writableStateFor(`${colOid}.${row.instance_id}`) === true}
                             <button
                               data-testid="grid-set-pencil"
@@ -1295,7 +1316,21 @@
                 </button>
               {/if}
             </div>
-            <div class="px-2 py-1 font-mono text-13 text-base-content/60" style="width: {colType}px; min-width: {COL_MIN_TYPE}px; max-width: {COL_MAX_TYPE}px;">{row.type}</div>
+            <div class="px-2 py-1 font-mono text-13 text-base-content/60 flex items-center gap-1" style="width: {colType}px; min-width: {COL_MIN_TYPE}px; max-width: {COL_MAX_TYPE}px;">
+              {#if row.setEcho}
+                <!-- The agent's Set receipt, not a read: real devices echo a
+                     normalized value and some drop the write after answering
+                     noError (launch-beta/33). Say what it is, offer the read. -->
+                <span data-testid="row-set-echo" class="text-warning whitespace-nowrap" title="The agent's Set echo. Not read back from the device: agents can echo a normalized value, or accept a write they then ignore.">set (echo)</span>
+                <button
+                  data-testid="row-reread-btn"
+                  aria-label="Re-read {row.displayName} from the device"
+                  title="Re-read the value from the device"
+                  class="btn btn-ghost btn-xs shrink-0 -my-1 -ml-1"
+                  onclick={(e) => { e.stopPropagation(); requestReread(row.fullPath, row.displayName); }}
+                ><RotateCw class="w-3.5 h-3.5" /></button>
+              {:else}{row.type}{/if}
+            </div>
           </div>
           {/snippet}
         </Virtualizer>
