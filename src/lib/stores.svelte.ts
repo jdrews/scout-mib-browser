@@ -29,6 +29,12 @@ const raw = $state({
   // effect consumes it. Null = no pending request.
   revealInTree: null as { oid: string; seq: number } | null,
   contextMenuTarget: null as ContextMenuTarget | null,
+  // A request to read one OID back from the device (the Re-read action on a
+  // Set row, launch-beta/33). TargetBar owns the SNMP calls and consumes it;
+  // the seq makes repeated reads of the same OID distinct requests.
+  // `name` is the label the requester shows, for the status line.
+  // Null = no pending request.
+  rereadRequest: null as { oid: string; name: string; seq: number } | null,
   // The byte value shown in the hex view modal (right-click a value cell or
   // follow the "… more bytes" hint in raw mode). Null = closed.
   hexViewTarget: null as HexViewTarget | null,
@@ -132,14 +138,16 @@ export function requestTreeReveal(oid: string): void {
 
 /** Merges a successful Set into the current Result Set: the matching binding
  * is replaced in place (appended when absent), the matching grid cell is
- * updated, and response warnings join the set's warnings. */
+ * updated, and response warnings join the set's warnings. The row is marked
+ * `setEcho`: what the agent answered is a receipt, not the device's state
+ * (launch-beta/33), so the grid says so and offers a Re-read. */
 export function mergeSetIntoResultSet(
   oid: string,
   value: SnmpValue,
   warning: boolean | undefined,
   response: ResultSet
 ): void {
-  const binding: VariableBinding = { oid, value, warning };
+  const binding: VariableBinding = { oid, value, warning, setEcho: true };
   const idx = raw.executionBindings.findIndex((b) => b.oid === oid);
   if (idx >= 0) {
     raw.executionBindings[idx] = binding;
@@ -165,6 +173,30 @@ export function mergeSetIntoResultSet(
     raw.executionResults.warnings = warnings.length > 0 ? warnings : undefined;
     raw.executionResults.partial = raw.executionResults.partial || response.partial;
   }
+}
+
+/** Replaces a row's Set echo with the value the device reports now (the
+ * Re-read action, launch-beta/33). In place, so a Set into a walk or a grid
+ * keeps the rest of the Result Set, and the echo marker is gone: this value
+ * was read. Returns false when the OID is no longer on screen (a newer run
+ * replaced it between the request and the answer). */
+export function applyRereadToResultSet(oid: string, value: SnmpValue): boolean {
+  const idx = raw.executionBindings.findIndex((b) => b.oid === oid);
+  if (idx < 0) return false;
+  const binding: VariableBinding = { oid, value };
+  raw.executionBindings[idx] = binding;
+
+  const grid = raw.tableResult;
+  if (grid) {
+    for (const row of grid.rows) {
+      for (const [colOid, cell] of Object.entries(row.cells)) {
+        if (`${colOid}.${row.instance_id}` === oid) {
+          row.cells[colOid] = { value: binding, missing: false };
+        }
+      }
+    }
+  }
+  return true;
 }
 
 export const S = new Proxy(raw, {

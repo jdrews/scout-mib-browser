@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ArrowDown, ArrowUp, Binary, Pencil, Trash2, TriangleAlert, X } from "lucide-svelte";
+  import { ArrowDown, ArrowUp, Binary, Pencil, RotateCw, Trash2, TriangleAlert, X } from "lucide-svelte";
   import { S, clearResults, requestTreeReveal } from "$lib/stores.svelte";
   import type { VariableBinding, SnmpValue, ResultSet, TreeNode, TableResult, TableRowData, TableCell, TableIndexColumn, ResultRow, MibNodeDetails } from "$lib/types";
   import { hexDumpLines, interpretBytes, interpretationLabel, asn1TypeCodeText, cappedDump } from "$lib/hexdump";
@@ -160,6 +160,7 @@
       type: typeLabel(b.value),
       value: exportMod.valueDisplay(b.value),
       warning: !!b.warning,
+      setEcho: !!b.setEcho,
       snmpValue: b.value,
     };
   }
@@ -280,6 +281,14 @@
 
   function openHexView(oid: string, displayName: string, value: SnmpValue) {
     S.hexViewTarget = { oid, displayName, value };
+  }
+
+  // A Set row carries the agent's echo. Re-reading is TargetBar's job (it
+  // owns the target config and the connection marking), so the row raises a
+  // request and the seq makes repeated reads of the same OID distinct.
+  let rereadSeq = 0;
+  function requestReread(oid: string, name: string) {
+    S.rereadRequest = { oid, name, seq: ++rereadSeq };
   }
 
   // ── Writability resolution (Set affordances) ───────────────────────────────
@@ -460,13 +469,30 @@
   let selectedColumns = $state<string[]>([]);
 
   /** The full column set for the selection panel: metadata columns when
-   *  available, else whatever the last run fetched. */
+   *  available, else whatever the last run fetched. Once the engine decoded
+   *  the row suffixes, the index components render as their own pinned
+   *  columns, so they leave the selectable data set along with the grid: the
+   *  panel's count and the rendered header are one truth (launch-beta/29). */
   let allSelectableColumns = $derived(
-    tableInfo && tableInfo.columnOids.length > 0 ? tableInfo.columnOids : gridColumns,
+    (tableInfo && tableInfo.columnOids.length > 0 ? tableInfo.columnOids : gridColumns).filter(
+      (c) => !hasDecodedIndexes || !isIndexColumn(c),
+    ),
   );
 
-  // What actually renders: fetched columns ∩ selected columns.
-  let visibleGridColumns = $derived(gridColumns.filter((c) => selectedColumns.includes(c)));
+  /** The selection as the grid applies it. The stored selection is the run's
+   *  fetched set (and persisted per table), so it can name an index component;
+   *  once the pinned column carries that component it is not a data column
+   *  any more (launch-beta/29). Everything that renders or counts uses this, so
+   *  the panel's master checkbox agrees with the header. */
+  let selection = $derived(
+    selectedColumns.filter((c) => !hasDecodedIndexes || !isIndexColumn(c)),
+  );
+
+  // What actually renders: fetched columns ∩ the applied selection. Without
+  // the index filter the row repeats its own key: `1 | ifIndex 1 | ifDescr …`.
+  // With the raw instance fallback (no decoded indexes) the data column is the
+  // only place the value appears, so it stays.
+  let visibleGridColumns = $derived(gridColumns.filter((c) => selection.includes(c)));
 
   function isIndexColumn(oid: string): boolean {
     return gridIndexCols.some((c) => c.oid === oid);
@@ -488,13 +514,12 @@
   let selectAllInput: HTMLInputElement | null = $state(null);
   function setAllColumns() {
     const total = allSelectableColumns.length;
-    selectedColumns =
-      selectedColumns.length === total && total > 0 ? [] : [...allSelectableColumns];
+    selectedColumns = selection.length === total && total > 0 ? [] : [...allSelectableColumns];
     if (tableResult) saveColumnSelection(tableResult.table_oid, selectedColumns);
   }
   $effect(() => {
     const total = allSelectableColumns.length;
-    const sel = selectedColumns.length;
+    const sel = selection.length;
     if (selectAllInput) selectAllInput.indeterminate = sel > 0 && sel < total;
   });
 
@@ -988,12 +1013,12 @@
       <div data-testid="columns-panel" class="px-4 py-2 border-b border-base-300 bg-base-100 max-h-60 overflow-y-auto">
         <p class="text-xs text-base-content/60 mb-1">Display columns — changes apply immediately.</p>
         <label title="Select or clear every column" class="flex items-center gap-2 py-1.5 mb-2 border-b border-base-300 cursor-pointer select-none">
-          <input type="checkbox" bind:this={selectAllInput} data-testid="select-all-cols" checked={selectedColumns.length === allSelectableColumns.length && allSelectableColumns.length > 0} onchange={() => setAllColumns()} class="scale-125" />
+          <input type="checkbox" bind:this={selectAllInput} data-testid="select-all-cols" checked={selection.length === allSelectableColumns.length && allSelectableColumns.length > 0} onchange={() => setAllColumns()} class="scale-125" />
           <span class="text-sm font-semibold">All columns</span>
         </label>
         {#each allSelectableColumns as col (col)}
           <label class="flex items-center gap-2 text-sm py-0.5 cursor-pointer">
-            <input type="checkbox" checked={selectedColumns.includes(col)} onchange={() => toggleColumn(col)} />
+            <input type="checkbox" checked={selection.includes(col)} onchange={() => toggleColumn(col)} />
             <span>{columnName(col)}</span>
             {#if isIndexColumn(col)}<span class="badge badge-xs badge-outline">index</span>{/if}
           </label>
@@ -1099,7 +1124,10 @@
                                columns wrap, clamped to three lines until clicked. -->
                           <span
                             data-value-clamp-target={key}
-                            class="min-w-0 {gridColWidths[colOid] ? 'block break-all flex-1' : ''}{gridColWidths[colOid] && !expandedCells.has(key) ? ' value-clamp' : ''}"
+                            class="min-w-0 {gridColWidths[colOid] ? 'block break-all flex-1' : ''}{gridColWidths[colOid] && !expandedCells.has(key) ? ' value-clamp' : ''}{cell.value.setEcho ? ' text-warning' : ''}"
+                            title={cell.value.setEcho
+                              ? "The agent's Set echo. Not read back from the device."
+                              : undefined}
                             onclick={() => onGridValueClick(row.instance_id, colOid)}
                           >{exportMod.valueDisplay(cell.value.value)}</span>
                         {:else}
@@ -1107,6 +1135,15 @@
                         {/if}
                         {#if cell.value}
                           {@const cellValue = cell.value}
+                          {#if cellValue.setEcho}
+                            <button
+                              data-testid="grid-reread-btn"
+                              aria-label="Re-read {columnName(colOid)}.{row.instance_id} from the device"
+                              class="btn btn-ghost btn-xs shrink-0 -my-1"
+                              title="Re-read the value from the device"
+                              onclick={(e) => { e.stopPropagation(); requestReread(`${colOid}.${row.instance_id}`, `${columnName(colOid)}.${row.instance_id}`); }}
+                            ><RotateCw class="w-4 h-4" /></button>
+                          {/if}
                           {#if writableStateFor(`${colOid}.${row.instance_id}`) === true}
                             <button
                               data-testid="grid-set-pencil"
@@ -1279,7 +1316,21 @@
                 </button>
               {/if}
             </div>
-            <div class="px-2 py-1 font-mono text-13 text-base-content/60" style="width: {colType}px; min-width: {COL_MIN_TYPE}px; max-width: {COL_MAX_TYPE}px;">{row.type}</div>
+            <div class="px-2 py-1 font-mono text-13 text-base-content/60 flex items-center gap-1" style="width: {colType}px; min-width: {COL_MIN_TYPE}px; max-width: {COL_MAX_TYPE}px;">
+              {#if row.setEcho}
+                <!-- The agent's Set receipt, not a read: real devices echo a
+                     normalized value and some drop the write after answering
+                     noError (launch-beta/33). Say what it is, offer the read. -->
+                <span data-testid="row-set-echo" class="text-warning whitespace-nowrap" title="The agent's Set echo. Not read back from the device: agents can echo a normalized value, or accept a write they then ignore.">set (echo)</span>
+                <button
+                  data-testid="row-reread-btn"
+                  aria-label="Re-read {row.displayName} from the device"
+                  title="Re-read the value from the device"
+                  class="btn btn-ghost btn-xs shrink-0 -my-1 -ml-1"
+                  onclick={(e) => { e.stopPropagation(); requestReread(row.fullPath, row.displayName); }}
+                ><RotateCw class="w-3.5 h-3.5" /></button>
+              {:else}{row.type}{/if}
+            </div>
           </div>
           {/snippet}
         </Virtualizer>

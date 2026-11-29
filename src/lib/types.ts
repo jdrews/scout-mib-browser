@@ -108,6 +108,11 @@ export interface VariableBinding {
   oid: string;
   value: SnmpValue;
   warning?: boolean;
+  /** The value is the agent's Set response, not a value read back from the
+   *  device. Real agents normalize what they echo (IOS appends the domain)
+   *  and some accept a write they then ignore, so an echo is a receipt, not
+   *  a state report (launch-beta/33). Frontend-only: never on the wire. */
+  setEcho?: boolean;
 }
 
 /** A non-fatal issue encountered during an SNMP operation. */
@@ -203,6 +208,9 @@ export interface ResultRow {
   type: string;
   value: string;
   warning: boolean;
+  /** The value is the agent's Set echo rather than a read (launch-beta/33):
+   *  the Type column says so and offers a Re-read. */
+  setEcho: boolean;
   /** The binding's live value — used by raw-mode rendering and the inspector. */
   snmpValue: SnmpValue;
 }

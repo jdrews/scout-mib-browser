@@ -1,11 +1,12 @@
 <script lang="ts">
   import { Settings } from "lucide-svelte";
   import { mibSearch, mibResolveOid, mibNodeDetails } from "$lib/tauriCommands";
-  import { S } from "$lib/stores.svelte";
+  import { S, applyRereadToResultSet } from "$lib/stores.svelte";
   import { schedulePersistTargetConfig } from "$lib/persistTarget";
   import { markConnected, markDisconnected, hasErrorWarning, streamingOutcome } from "$lib/connectionLogic";
   import { RunGuard } from "$lib/runGuard";
   import { setGuard, effectiveSetOid, setDetailsFor } from "$lib/setLogic";
+  import { valueDisplay } from "$lib/export";
   import { pluralize } from "$lib/format";
   import type { MibSearchResult, TreeNode, SnmpOperation, VariableBinding, ResultSet, TableInfo, TableResult, MibNodeDetails } from "$lib/types";
 
@@ -623,6 +624,69 @@
       name: details?.name,
       details,
     };
+  }
+
+  // ── Re-read a Set echo (launch-beta/33) ────────────────────────────────────
+  // The row action in ResultsPane raises the request; TargetBar owns the SNMP
+  // calls, so it answers it here. A one-OID Get, merged in place: the rest of
+  // the walk or grid survives, and the row's echo marker clears because this
+  // value was read from the device.
+  let rereadSeq = 0;
+  let lastRereadReq = 0;
+
+  // The seq guard makes each request fire exactly once, including repeats of
+  // the same OID (same pattern as the tree's reveal request).
+  $effect(() => {
+    const req = S.rereadRequest;
+    if (!req || req.seq === lastRereadReq) return;
+    lastRereadReq = req.seq;
+    void performReread(req.oid, req.name, req.seq);
+  });
+
+  async function performReread(oid: string, name: string, seq: number) {
+    // The newest request owns the status bar: an answer to an older one is
+    // dropped rather than overwriting a fresher read.
+    rereadSeq = seq;
+    const cfg = S.targetConfig;
+    if (!cfg.host) {
+      S.statusText = "No target configured";
+      return;
+    }
+    // A run in flight owns the busy flag and the status bar; a re-read riding
+    // alongside a stream must not clear either when it lands.
+    const sharedRun = S.isExecuting;
+    if (!sharedRun) S.isExecuting = true;
+    const done = () => {
+      if (rereadSeq === seq && !sharedRun) S.isExecuting = false;
+    };
+    S.statusText = `Re-reading ${oid}…`;
+    try {
+      const cmds = await import("$lib/tauriCommands");
+      const result = await cmds.snmpGet(cfg, [oid]);
+      if (rereadSeq !== seq) return;
+      const binding = result.bindings.find((b) => b.oid === oid);
+      if (!binding) {
+        S.statusText = `Re-read returned no value for ${oid}`;
+        return;
+      }
+      if (!applyRereadToResultSet(oid, binding.value)) {
+        S.statusText = `Re-read dropped: ${oid} is no longer in the results`;
+        return;
+      }
+      markConnected();
+      S.statusText = `Re-read ${name} = ${valueDisplay(binding.value)}`;
+    } catch (err) {
+      console.error("Re-read failed:", err);
+      if (rereadSeq !== seq) return;
+      const msg = String(err);
+      if (msg.includes("Cancelled by user")) S.statusText = "Re-read cancelled";
+      else {
+        markDisconnected();
+        S.statusText = `Re-read failed: ${msg}`;
+      }
+    } finally {
+      done();
+    }
   }
 
   let oidInputEl: HTMLInputElement;
