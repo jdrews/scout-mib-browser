@@ -164,9 +164,29 @@ async function wheelUntil(
   return s;
 }
 
+/** Startup guard (launch-beta/32): an app instance that never finished its
+ *  MIB load leaves TargetBar unmounted and the tree at its root skeleton, and
+ *  the helpers below then die on a null element inside browser.execute with no
+ *  diagnosis. Fail with the state the page is actually in. */
+async function requireReady(): Promise<void> {
+  const state = (await browser.execute(() => ({
+    targetBar: !!document.querySelector("[data-testid='op-select']"),
+    treeRows: document.querySelectorAll("[data-tree-node]").length,
+    nodes: document.querySelector("[data-testid='node-count']")?.textContent ?? "",
+    status: document.querySelector("[data-testid='status-text']")?.textContent ?? "",
+  }))) as { targetBar: boolean; treeRows: number; nodes: string; status: string };
+  if (!state.targetBar || state.treeRows === 0 || !/\d+ nodes? loaded/.test(state.nodes)) {
+    throw new Error(
+      `app is not ready for the system log specs: targetBar=${state.targetBar} ` +
+        `treeRows=${state.treeRows} nodes="${state.nodes}" status="${state.status}"`,
+    );
+  }
+}
+
 describe("System log mouse scrolling", () => {
   before(async () => {
     await waitForAppReady();
+    await requireReady();
   });
 
   it("wheel over the log pane scrolls the log (not the results)", async () => {
@@ -391,6 +411,7 @@ describe("System log mouse scrolling", () => {
 describe("System log open/close controls", () => {
   before(async () => {
     await waitForAppReady();
+    await requireReady();
   });
 
   it("footer button toggles the pane", async () => {

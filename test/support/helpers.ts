@@ -43,12 +43,24 @@ export function readAppLog(): string {
   return newest ? fs.readFileSync(path.join(dir, newest), "utf8") : "";
 }
 
+/** Reads the footer node count without throwing. 0 is the pre-load state: the
+ *  tree is the built-in skeleton (ccitt/iso/other), name lookups fall back to
+ *  numeric OIDs, and TargetBar may not be mounted yet. The element is empty
+ *  until the first MIB load finishes, so a plain parse would throw mid-startup. */
+async function loadedNodeCount(): Promise<number> {
+  const el = await $('[data-testid="node-count"]');
+  const text = (await el.getText().catch(() => "")) ?? "";
+  return Number(/(\d+) nodes? loaded/.exec(text)?.[1] ?? 0);
+}
+
 /**
  * Waits until the app has finished its startup sequence. The Tauri app process
  * persists across spec files (one shared session), so the footer status may be
  * a stale message from an earlier file ("Connection failed: ...", "Get complete:
  * ...") instead of "Ready". Any non-empty, non-loading status means the app is
- * up and the MIB tree is loaded. Returns the current status text.
+ * up; the footer node count is what proves the async MIB load finished, which
+ * the status text alone does not (launch-beta/32: specs that only checked the
+ * status ran against skeleton-tree instances). Returns the current status text.
  */
 export async function waitForAppReady(timeoutMs = 45000): Promise<string> {
   const el = await $('[data-testid="status-text"]');
@@ -58,14 +70,16 @@ export async function waitForAppReady(timeoutMs = 45000): Promise<string> {
     await browser.waitUntil(
       async () => {
         last = (await el.getText()) ?? "";
-        return last.trim() !== "" && !last.startsWith("Loading");
+        return last.trim() !== "" && !last.startsWith("Loading") && (await loadedNodeCount()) > 0;
       },
       { timeout: timeoutMs, interval: 250 }
     );
   } catch {
     // waitUntil's own timeout message is built before the first poll, so it
-    // can't include `last`; rethrow with the real captured value.
-    throw new Error(`app never finished loading (last: "${last}")`);
+    // can't include the captured state; rethrow with it.
+    throw new Error(
+      `app never finished loading (last: "${last}", nodes: ${await loadedNodeCount()})`,
+    );
   }
   return last;
 }
