@@ -149,32 +149,43 @@
    menus mount fresh each time they open ({#if} blocks), and an animation
    on insertion always plays, while a transition depends on the engine
    comparing pre/post-insertion styles. Closing stays instant (the element
-   unmounts) — the spec asks for open motion only.
+   unmounts); the spec asks for open motion only.
 
-   Modal: daisyUI 5.7's box scales in from .95 (300 ms ease-out) while its
-   opacity lags 50 ms behind for 200 ms, and the backdrop fades at 100 ms —
-   three motions that don't agree. Replace with the standard: box and
-   backdrop both fade + rise over 180 ms on the shared curve. scale: 1 and
-   transition: none on the box retire daisyUI's scale-in so the animation
-   owns the motion; the backdrop's animation overrides its 100 ms fade. */
+   Modal: the scrim fades in over 180 ms and the box does not animate. Fading
+   opacity on the box, or on .modal, which contains it, makes the dialog
+   translucent for the length of the animation and the page behind reads
+   through it: launch-beta/21 caught a results row under the Set dialog's
+   title 50 ms into the open (the invariant is asserted in
+   test/specs/dialog-motion.spec.ts). daisyUI 5.8 does both (the box scales
+   in from .95 with a 200 ms opacity lag, the dialog fades at 100 ms), so
+   scale: 1, opacity: 1 and transition: none on the box, plus opacity: 1 and
+   transition: none on the dialog, retire it: the box is opaque from its
+   first frame. The scrim's dim is a background-color, so it fades on its
+   own without touching the box.
+
+   Menus keep the fade + rise: they are small and transient, over content the
+   user is not reading, so the translucency is not legible text. */
 @keyframes rise-in {
   from {
     opacity: 0;
     translate: 0 6px;
   }
 }
-@keyframes fade-in {
+@keyframes scrim-in {
   from {
-    opacity: 0;
+    background-color: #0000;
   }
 }
 .modal-box {
   scale: 1;
+  opacity: 1;
   transition: none;
-  animation: rise-in var(--duration-base) var(--ease-smooth) both;
+  animation: none;
 }
 .modal.modal-open {
-  animation: fade-in var(--duration-base) var(--ease-smooth) both;
+  opacity: 1;
+  transition: none;
+  animation: scrim-in var(--duration-base) var(--ease-smooth) both;
 }
 /* MenuBar dropdowns + the context menu: the same 180 ms fade + 6 px rise,
    applied with a class so any future menu gets the standard for free. */
