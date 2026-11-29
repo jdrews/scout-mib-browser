@@ -157,6 +157,9 @@ describe("Menus & settings (app-level settings)", function () {
     const filter = await $("[data-testid='mibs-filter-input']");
     const all = await readMibRows();
 
+    // No clear affordance while the box is empty.
+    expect(await $("[data-testid='mibs-filter-clear']")).not.toBeExisting();
+
     // "fallback" isolates the broken MIB.
     await filter.setValue("fallback");
     let rows = await readMibRows();
@@ -167,8 +170,10 @@ describe("Menus & settings (app-level settings)", function () {
     await filter.setValue("zzz-no-such-mib");
     await expect(await $("[data-testid='mibs-no-match']")).toBeExisting();
 
-    // Clearing restores the full list.
-    await filter.setValue("");
+    // The clear (x) button empties the box and restores the full list
+    // (launch-beta/30).
+    await (await $("[data-testid='mibs-filter-clear']")).click();
+    expect(await filter.getValue()).toBe("");
     expect((await readMibRows()).length).toBe(all.length);
   });
 
@@ -190,7 +195,7 @@ describe("Menus & settings (app-level settings)", function () {
     ).reduce((a, b) => a + b, 0);
 
     await (await $("[data-testid='unload-selected-btn']")).click();
-    expect(await waitForStatus(/^Unloaded \d+ MIBs$/, 30000)).toMatch(/^Unloaded \d+ MIBs$/);
+    expect(await waitForStatus(/^Unloaded \d+ MIBs?$/, 30000)).toMatch(/^Unloaded \d+ MIBs?$/);
 
     // The list is empty and the app footer shows no loaded nodes.
     await browser.waitUntil(

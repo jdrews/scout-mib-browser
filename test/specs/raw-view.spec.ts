@@ -2,8 +2,12 @@ import {
   CHAIN_TO_INTERFACES,
   expandTo,
   go,
+  restoreTargetPort,
   resultsBodyHasText,
   selectTreeNode,
+  setTargetPort,
+  SYNTH_AGENT_PORT,
+  typeOid,
   waitForAppReady,
   waitForStatus,
 } from "../support/helpers";
@@ -118,5 +122,81 @@ describe("Raw view (hex + text) of OID results", () => {
     expect(await resultsBodyHasText("MAC address: 00:12:79:62:f9:40")).toBe(false);
     expect(await resultsBodyHasText("00 12 79 62 f9 40")).toBe(false);
     expect(await resultsBodyHasText("0x000005dc (1500)")).toBe(false);
+  });
+});
+
+// The inline dump is capped at RAW_DUMP_MAX_ROWS (16) x 16 bytes = 256, and a
+// longer value ends with a "… N bytes more" button that opens the uncapped
+// Hex View. Nothing on the primary agent is that long, so this runs against
+// the synthetic agent's synthLongNote (launch-beta/25). The exact length is
+// not hardcoded: snmpsim trims the fixture's trailing whitespace, so the
+// assertions derive the full length from what the app itself reports.
+const SYNTH_LONG_NOTE_OID = "1.3.6.1.2.1.15432.1.4.0";
+const RAW_DUMP_CAP_BYTES = 256;
+
+describe("Raw view: values past the inline dump cap (launch-beta/25)", () => {
+  before(async () => {
+    await waitForAppReady();
+    await setTargetPort(SYNTH_AGENT_PORT);
+  });
+
+  after(async () => {
+    const toggle = await $("[data-testid='raw-toggle']");
+    if (
+      await toggle.isExisting() &&
+      ((await toggle.getAttribute("class")) ?? "").includes("btn-active")
+    ) {
+      await toggle.click();
+      await browser.pause(200);
+    }
+    await restoreTargetPort();
+  });
+
+  it("the more-bytes button opens the full hex view", async () => {
+    await typeOid(SYNTH_LONG_NOTE_OID);
+    await go("get");
+    await waitForStatus(/^Get complete: 1 binding$/, 30000);
+
+    await (await $("[data-testid='raw-toggle']")).click();
+    await browser.pause(300);
+
+    const more = await $("[data-testid='raw-more-bytes']");
+    await expect(more).toBeExisting();
+    const moreText = (await more.getText()) ?? "";
+    const hidden = Number(/(\d+)/.exec(moreText)?.[1]);
+    expect(Number.isFinite(hidden)).toBe(true);
+    expect(moreText).toBe(`… ${hidden} more bytes`);
+    // The inline dump stops at the cap (the button lives inside the dump box,
+    // so count the row divs, not text lines).
+    const inlineRows = await browser.execute(() => {
+      const d = document.querySelector("[data-testid='raw-hexdump']");
+      return d ? d.querySelectorAll("div.flex").length : -1;
+    });
+    expect(inlineRows).toBe(RAW_DUMP_CAP_BYTES / 16);
+
+    await more.click();
+    const modal = await $("[data-testid='hex-view-modal']");
+    await expect(modal).toBeExisting();
+    expect((await (await $("[data-testid='hex-view-name']")).getText()) ?? "").toBe(
+      "synthLongNote.0",
+    );
+    // Inline cap + hidden tail is the whole value, and the modal is uncapped.
+    const total = RAW_DUMP_CAP_BYTES + hidden;
+    expect(((await modal.getText()) ?? "").includes(`${total} bytes`)).toBe(true);
+    const modalDump = await browser.execute(() => {
+      const rows = document.querySelectorAll("[data-testid='hex-view-dump'] div.flex");
+      const last = rows[rows.length - 1];
+      return {
+        rows: rows.length,
+        lastOffset: last ? (last.querySelector("span")?.textContent ?? "") : "",
+      };
+    });
+    expect(modalDump.rows).toBe(Math.ceil(total / 16));
+    expect(modalDump.lastOffset).toBe(
+      ((Math.ceil(total / 16) - 1) * 16).toString(16).padStart(4, "0"),
+    );
+
+    await (await $("[data-testid='hex-close-btn']")).click();
+    await expect(await $("[data-testid='hex-view-modal']")).not.toBeExisting();
   });
 });

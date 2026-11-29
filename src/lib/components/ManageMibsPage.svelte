@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ArrowDown, ArrowUp } from "lucide-svelte";
+  import { ArrowDown, ArrowUp, X } from "lucide-svelte";
   import { S } from "$lib/stores.svelte";
   import { mibLoadedList } from "$lib/tauriCommands";
   import { addMibDirectory, addMibFiles, unloadMibs } from "$lib/mibManager";
@@ -145,7 +145,7 @@
     if (paths.length === 0) return;
     try {
       await unloadMibs(paths);
-      S.statusText = `Unloaded ${paths.length} MIBs`;
+      S.statusText = `Unloaded ${pluralize(paths.length, "MIB")}`;
       selected = [];
       await refetch();
     } catch (err) {
@@ -231,7 +231,7 @@
           >
             Unload all {pluralize(mibs.length, "module")}?
             <button data-testid="unload-all-confirm-btn" class="btn btn-sm btn-error" onclick={unloadAll}>
-              Unload all
+              Unload All
             </button>
             <button data-testid="unload-all-cancel-btn" class="btn btn-sm btn-ghost" onclick={() => (confirmUnloadAll = false)}>
               Cancel
@@ -240,7 +240,20 @@
         {:else}
           <button data-testid="unload-all-btn" class="btn btn-sm btn-error" onclick={() => (confirmUnloadAll = true)}>Unload All</button>
         {/if}
-        <input data-testid="mibs-filter-input" aria-label="Filter MIBs" type="text" placeholder="Filter" class="input input-bordered input-sm w-40 font-mono" bind:value={filterText} />
+        <div class="relative">
+          <input data-testid="mibs-filter-input" aria-label="Filter MIBs" type="text" placeholder="Filter" class="input input-bordered input-sm w-40 font-mono pr-8" bind:value={filterText} />
+          {#if filterText}
+            <!-- The filter had no way out except selecting all the text
+                 (launch-beta/30). -->
+            <button
+              data-testid="mibs-filter-clear"
+              aria-label="Clear filter"
+              title="Clear filter"
+              class="btn btn-ghost btn-xs absolute right-1 top-1/2 -translate-y-1/2 text-base-content/60 hover:text-base-content"
+              onclick={() => (filterText = "")}
+            ><X class="w-3.5 h-3.5" /></button>
+          {/if}
+        </div>
       </div>
     </div>
 

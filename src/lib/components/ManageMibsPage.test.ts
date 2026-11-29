@@ -90,6 +90,75 @@ describe("ManageMibsPage Unload All confirmation (launch-beta/11)", () => {
   });
 });
 
+// Launch-beta polish from the 2026-11-27 human pass: the filter box had no
+// way to clear itself, the unload status said "1 MIBs", and the confirmation
+// button's label did not match the button it confirms.
+describe("ManageMibsPage filter clear and unload copy (launch-beta/24, 30)", () => {
+  beforeEach(() => {
+    mockedInvoke.mockReset();
+    mockedInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "mib_loaded_list") return Promise.resolve(mibs);
+      if (cmd === "mib_unload_many") return Promise.resolve(unloadedStatus);
+      if (cmd === "mib_oid_name_map") return Promise.resolve([]);
+      if (cmd === "mib_tree") return Promise.resolve([]);
+      return Promise.resolve(undefined);
+    });
+    S.manageMibsOpen = true;
+    S.statusText = "Ready";
+  });
+
+  afterEach(() => {
+    cleanup();
+    S.manageMibsOpen = false;
+    S.statusText = "Ready";
+  });
+
+  async function renderOpenPage() {
+    render(ManageMibsPage);
+    await waitFor(() => expect(screen.getByTestId("mibs-table")).toBeTruthy());
+  }
+
+  it("offers no clear button while the filter is empty", async () => {
+    await renderOpenPage();
+    expect(screen.queryByTestId("mibs-filter-clear")).toBeNull();
+  });
+
+  it("the clear button empties the filter and restores every row", async () => {
+    await renderOpenPage();
+    const input = screen.getByTestId("mibs-filter-input") as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: "IF-MIB" } });
+    await waitFor(() => expect(screen.getAllByTestId("mib-row").length).toBe(1));
+
+    await fireEvent.click(screen.getByTestId("mibs-filter-clear"));
+    await waitFor(() => expect(screen.getAllByTestId("mib-row").length).toBe(2));
+    expect(input.value).toBe("");
+    expect(screen.queryByTestId("mibs-filter-clear")).toBeNull();
+  });
+
+  it("unloading one module reports the count in the singular", async () => {
+    await renderOpenPage();
+    await fireEvent.click(screen.getAllByTestId("mib-select")[0]);
+    await fireEvent.click(screen.getByTestId("unload-selected-btn"));
+    await waitFor(() => expect(S.statusText).toBe("Unloaded 1 MIB"));
+  });
+
+  it("unloading several modules reports the count in the plural", async () => {
+    await renderOpenPage();
+    await fireEvent.click(screen.getByTestId("select-all-mibs"));
+    await fireEvent.click(screen.getByTestId("unload-selected-btn"));
+    await waitFor(() => expect(S.statusText).toBe("Unloaded 2 MIBs"));
+  });
+
+  it("the confirmation action repeats the trigger button's label", async () => {
+    await renderOpenPage();
+    await fireEvent.click(screen.getByTestId("unload-all-btn"));
+    const confirm = await screen.findByTestId("unload-all-confirm-btn");
+    expect(confirm.textContent?.trim()).toBe("Unload All");
+    // The trigger is swapped out for the bar, so the two never coexist.
+    expect(screen.queryByTestId("unload-all-btn")).toBeNull();
+  });
+});
+
 // axe (launch-beta/13): the page replaces the MIB Browser + Results view,
 // which lives inside <main> — the page must carry that landmark itself, or
 // the whole Manage MIBs state has no main landmark (landmark-one-main) and

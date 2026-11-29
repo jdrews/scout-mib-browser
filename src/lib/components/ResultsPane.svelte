@@ -2,7 +2,7 @@
   import { ArrowDown, ArrowUp, Binary, Pencil, Trash2, TriangleAlert, X } from "lucide-svelte";
   import { S, clearResults, requestTreeReveal } from "$lib/stores.svelte";
   import type { VariableBinding, SnmpValue, ResultSet, TreeNode, TableResult, TableRowData, TableCell, TableIndexColumn, ResultRow, MibNodeDetails } from "$lib/types";
-  import { hexDumpLines, interpretBytes, interpretationLabel, asn1TypeCodeText, BYTES_PER_ROW } from "$lib/hexdump";
+  import { hexDumpLines, interpretBytes, interpretationLabel, asn1TypeCodeText, cappedDump } from "$lib/hexdump";
   import type { ExportFormat } from "$lib/export";
   import * as exportMod from "$lib/export";
   import { saveToFile, mibNodeDetails } from "$lib/tauriCommands";
@@ -1230,8 +1230,7 @@
             <div class="flex-1 min-w-30 px-2 py-1 font-mono text-13 flex items-start gap-1" oncontextmenu={(e) => onValueContextMenu(e, row.fullPath, row.displayName, row.snmpValue)}>
               {#if showRaw && exportMod.isByteValue(row.snmpValue)}
                 {@const bytes = exportMod.byteData(row.snmpValue)}
-                {@const dumpBytes = bytes.slice(0, RAW_DUMP_MAX_ROWS * BYTES_PER_ROW)}
-                {@const hiddenBytes = bytes.length - dumpBytes.length}
+                {@const { shown: dumpBytes, hidden: hiddenBytes } = cappedDump(bytes, RAW_DUMP_MAX_ROWS)}
                 {@const interp = interpretBytes(bytes)}
                 {@const typeCode = exportMod.rawTypeCode(row.snmpValue)}
                 <div data-testid="raw-hexdump" class="my-0.5 flex-1 min-w-0">
@@ -1254,7 +1253,7 @@
                       class="text-xs text-primary hover:underline bg-transparent border-0 p-0 cursor-pointer"
                       title="Open full hex view"
                       onclick={(e) => { e.stopPropagation(); openHexView(row.fullPath, row.displayName, row.snmpValue); }}
-                    >… {hiddenBytes} more bytes</button>
+                    >… {pluralize(hiddenBytes, "more byte")}</button>
                   {/if}
                 </div>
               {:else}
