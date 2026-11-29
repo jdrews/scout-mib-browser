@@ -60,6 +60,43 @@ describe("Inspector pane", () => {
     expect(text).toContain("ifIndex");
   });
 
+  it("scrolls so the table index list stays reachable", async () => {
+    // launch-beta/22: the details box is a flex item, and a flex item's
+    // automatic minimum size is its content size. Without min-h-0 it grew
+    // past the pane's fixed height and painted below the window's bottom
+    // edge with no scrollbar on the pane or the body, so the "22 columns,
+    // indexed by:" list was unreachable.
+    await expandTo(CHAIN_TO_INTERFACES);
+    await selectTreeNode("ifTable");
+    const section = await $("[data-testid='inspector-table-section']");
+    await section.waitForExist({ timeout: 20000 });
+
+    const geom = await browser.execute(() => {
+      const pane = document.querySelector("[data-testid='inspector-pane']") as HTMLElement;
+      const scroller = document.querySelector("[aria-label='Node details']") as HTMLElement;
+      const target = document.querySelector(
+        "[data-testid='inspector-table-section']",
+      ) as HTMLElement;
+      scroller.scrollTop = scroller.scrollHeight;
+      return {
+        // The pane must own the overflow: content taller than its box, and a
+        // box that fits inside the pane.
+        scrollable: scroller.scrollHeight - scroller.clientHeight,
+        scrollerBottom: Math.round(scroller.getBoundingClientRect().bottom),
+        paneBottom: Math.round(pane.getBoundingClientRect().bottom),
+        sectionBottom: Math.round(target.getBoundingClientRect().bottom),
+        innerHeight: window.innerHeight,
+      };
+    });
+
+    expect(geom.scrollable).toBeGreaterThan(0);
+    expect(geom.scrollerBottom).toBeLessThanOrEqual(geom.paneBottom + 1);
+    // Scrolled to the end: the index list is inside the pane and the window.
+    expect(geom.sectionBottom).toBeLessThanOrEqual(geom.paneBottom + 1);
+    expect(geom.sectionBottom).toBeLessThanOrEqual(geom.innerHeight);
+    await expect(section).toBeDisplayedInViewport();
+  });
+
   it("shows enum values as a value → name list", async () => {
     await expandTo([...CHAIN_TO_MIB2, "synthTableMib.synthObjects"]);
     await selectTreeNode("synthState");

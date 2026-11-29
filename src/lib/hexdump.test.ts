@@ -10,6 +10,7 @@ import {
   interpretBytes,
   interpretationLabel,
   asn1TypeCodeText,
+  cappedDump,
   ipv4ToBytes,
   oidBerBytes,
   BYTES_PER_ROW,
@@ -47,6 +48,38 @@ describe("hexDumpLines", () => {
   it("uses four-digit hex offsets past 0xffff", () => {
     const rows = hexDumpLines(new Array(BYTES_PER_ROW * 4096 + 1).fill(0x41));
     expect(rows[rows.length - 1].offset).toBe("10000");
+  });
+});
+
+describe("cappedDump", () => {
+  const bytes = (n: number) => Array.from({ length: n }, (_, i) => 65 + (i % 26));
+
+  it("splits at maxRows rows and counts the hidden tail", () => {
+    const { shown, hidden } = cappedDump(bytes(408), 16);
+    expect(shown.length).toBe(256);
+    expect(hidden).toBe(152);
+    expect(hexDumpLines(shown)).toHaveLength(16);
+  });
+
+  it("hides nothing at exactly the cap", () => {
+    const { shown, hidden } = cappedDump(bytes(256), 16);
+    expect(shown.length).toBe(256);
+    expect(hidden).toBe(0);
+  });
+
+  it("counts one byte past the cap as one hidden byte", () => {
+    expect(cappedDump(bytes(257), 16)).toMatchObject({ shown: { length: 256 }, hidden: 1 });
+  });
+
+  it("passes short values through untouched", () => {
+    const { shown, hidden } = cappedDump(bytes(6), 16);
+    expect(shown.length).toBe(6);
+    expect(hidden).toBe(0);
+  });
+
+  it("handles an empty value and a zero-row cap", () => {
+    expect(cappedDump([], 16)).toEqual({ shown: [], hidden: 0 });
+    expect(cappedDump(bytes(10), 0)).toEqual({ shown: [], hidden: 10 });
   });
 });
 

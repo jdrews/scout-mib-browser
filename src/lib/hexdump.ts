@@ -10,6 +10,18 @@ export interface HexRow {
 
 export const BYTES_PER_ROW = 16;
 
+/** Inline dumps are row-capped: the first `maxRows` rows render inline and
+ *  everything past the cap is handed to the full hex view (the "… N more
+ *  bytes" affordance). One seam for that arithmetic so a cap change cannot
+ *  silently drop the affordance (launch-beta/25). */
+export function cappedDump(
+  bytes: number[],
+  maxRows: number,
+): { shown: number[]; hidden: number } {
+  const cap = Math.max(0, maxRows) * BYTES_PER_ROW;
+  return { shown: bytes.slice(0, cap), hidden: Math.max(0, bytes.length - cap) };
+}
+
 /** Strictly printable for the dump's ASCII column (space..tilde). */
 function isDumpPrintable(b: number): boolean {
   return b >= 0x20 && b <= 0x7e;

@@ -3,7 +3,7 @@
   import { S } from "$lib/stores.svelte";
   import { mibNodeDetails } from "$lib/tauriCommands";
   import type { MibNodeDetails, NamedValueInfo, SnmpValue, TableIndexColumn } from "$lib/types";
-  import { hexDumpLines, interpretBytes, interpretationLabel, asn1TypeCodeText, BYTES_PER_ROW } from "$lib/hexdump";
+  import { hexDumpLines, interpretBytes, interpretationLabel, asn1TypeCodeText, cappedDump } from "$lib/hexdump";
   import { isConfirmedWritable, effectiveSetOid, setDetailsFor } from "$lib/setLogic";
   import { dedent, pluralize } from "$lib/format";
 
@@ -237,8 +237,9 @@
           <p class="font-mono break-all">{oid}</p>
         </div>
       {:else}
-        <!-- Identity block: pinned above the scroll area. -->
-        <div data-testid="inspector-identity" class="px-4 py-3 border-b border-base-300 bg-base-100">
+        <!-- Identity block: pinned above the scroll area (shrink-0: the
+             scroll area is the flexible one). -->
+        <div data-testid="inspector-identity" class="shrink-0 px-4 py-3 border-b border-base-300 bg-base-100">
           <div class="flex items-center gap-2 flex-wrap">
             <span data-testid="inspector-name" class="font-semibold text-sm">{details.name}</span>
             <span data-testid="inspector-type" class="badge badge-outline badge-xs font-mono">{details.syntaxType}</span>
@@ -251,8 +252,12 @@
 
         <!-- Everything else scrolls. Focusable (tabindex) so the region is
              keyboard-reachable when its content overflows (axe
-             scrollable-region-focusable; UX-08). -->
-        <div class="flex-1 overflow-y-auto" tabindex="0" aria-label="Node details">
+             scrollable-region-focusable; UX-08). min-h-0 is what makes it
+             scroll at all: a flex item's automatic minimum size is its
+             content size, so without it this box grows past the pane's fixed
+             height and paints below the window with no scrollbar anywhere
+             (launch-beta/22). -->
+        <div class="flex-1 min-h-0 overflow-y-auto" tabindex="0" aria-label="Node details">
           {#if liveValue}
             <div data-testid="inspector-live-value" class="px-4 py-2 border-b border-base-300 bg-base-200/60">
               <div class="flex items-center justify-between gap-2 mb-1">
@@ -267,8 +272,7 @@
               <p class="text-xs text-base-content/60 mt-0.5">{liveValue.typeLabel}</p>
               {#if liveValue.bytes && liveValue.bytes.length > 0}
                 {@const bytes = liveValue.bytes}
-                {@const dumpBytes = bytes.slice(0, INSPECTOR_DUMP_MAX_ROWS * BYTES_PER_ROW)}
-                {@const hiddenBytes = bytes.length - dumpBytes.length}
+                {@const { shown: dumpBytes, hidden: hiddenBytes } = cappedDump(bytes, INSPECTOR_DUMP_MAX_ROWS)}
                 {@const interp = interpretBytes(bytes)}
                 <div data-testid="inspector-hexdump" class="mt-2">
                   {#if liveValue.typeCode !== undefined}
@@ -285,7 +289,7 @@
                     </div>
                   {/each}
                   {#if hiddenBytes > 0}
-                    <p class="text-xs text-base-content/40 mt-0.5">… {hiddenBytes} more bytes</p>
+                    <p class="text-xs text-base-content/40 mt-0.5">… {pluralize(hiddenBytes, "more byte")}</p>
                   {/if}
                 </div>
               {/if}
