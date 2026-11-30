@@ -182,6 +182,20 @@ function start(name, cmd, args, { logFile, shell = false, inherit = false } = {}
   }
   children.push({ name, pid: child.pid });
   child.on("error", (e) => warn(`${name} spawn error: ${String(e).split("\n")[0]}`));
+  // A helper that dies early is the story; say so at the moment it happens,
+  // with what it managed to print.
+  child.on("exit", (code, signal) => {
+    if (cleaned) return;
+    let tail = "";
+    if (logFile) {
+      try {
+        tail = fs.readFileSync(logFile, "utf8").trim().split("\n").slice(-6).join(" | ");
+      } catch {
+        /* no log to quote */
+      }
+    }
+    warn(`${name} exited (code=${code} signal=${signal})${tail ? `: ${tail}` : ""}`);
+  });
   return child;
 }
 
@@ -350,46 +364,78 @@ async function probeAgent(spec, py) {
     }
     await sleep(1000);
   }
-  const log = path.join(WORK_DIR, `${spec.key}-agent.log`);
-  let tail = "(no log)";
-  try {
-    tail = fs.readFileSync(log, "utf8").split("\n").slice(-25).join("\n");
-  } catch {
-    /* keep the placeholder */
-  }
-  console.error(`[e2e] ERROR: ${spec.label} did not answer on ${spec.port}. ${log}:\n${tail}`);
-  await cleanup(1);
+  await failWithLog(
+    `${spec.key}-agent`,
+    `${spec.label} did not answer on port ${spec.port} within 30 probes`,
+  );
 }
 
 // ── Vite ─────────────────────────────────────────────────────────────────────
+/**
+ * The app loads its frontend from `devUrl` (http://localhost:5173), so probe the
+ * names it uses. Node 24 resolves `localhost` IPv6-first and Vite binds what it
+ * resolves, so a 127.0.0.1-only probe can miss a healthy server.
+ */
+const VITE_PROBE_URLS = [
+  `http://localhost:${VITE_PORT}`,
+  `http://127.0.0.1:${VITE_PORT}`,
+  `http://[::1]:${VITE_PORT}`,
+];
+
+/**
+ * A cold checkout re-optimizes Vite's dependencies on first start, which on a CI
+ * runner takes minutes, not the ~1.5s it takes locally. The bash harness
+ * tolerated an unready server here (its probe loop never failed the run: WDIO
+ * started late and the app's own startup timeout absorbed it), so the budget
+ * has to cover the cold case.
+ */
+const VITE_READY_TIMEOUT_MS = 180_000;
+
+async function viteReady() {
+  for (const url of VITE_PROBE_URLS) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(1000) });
+      if (res.status < 500) return url;
+    } catch {
+      /* try the next name */
+    }
+  }
+  return null;
+}
+
+/** Quotable tail of a helper's log, for the failure message. */
+function logTail(name, lines = 25) {
+  try {
+    return fs.readFileSync(path.join(WORK_DIR, `${name}.log`), "utf8").split("\n").slice(-lines).join("\n");
+  } catch {
+    return "(no log)";
+  }
+}
+
+/** Fails the run with the helper's own log, and ships the logs to CI. */
+async function failWithLog(name, message) {
+  console.error(`[e2e] ERROR: ${message}. ${name}.log:\n${logTail(name)}`);
+  preserveFailureLogs();
+  await cleanup(1);
+}
+
 async function startVite() {
   info(`starting Vite dev server on port ${VITE_PORT}...`);
   start("vite", npxCommand, ["vite", "--port", String(VITE_PORT)], {
     logFile: path.join(WORK_DIR, "vite.log"),
     shell: isWindows,
   });
-  for (let i = 1; i <= 30; i++) {
-    try {
-      const res = await fetch(`http://127.0.0.1:${VITE_PORT}`, {
-        signal: AbortSignal.timeout(1000),
-      });
-      if (res.status < 500) {
-        info("Vite is ready");
-        return;
-      }
-    } catch {
-      /* not up yet */
+  const deadline = Date.now() + VITE_READY_TIMEOUT_MS;
+  for (let tick = 1; Date.now() < deadline; tick++) {
+    const url = await viteReady();
+    if (url) {
+      info(`Vite is ready (${url})`);
+      return;
     }
+    if (tick % 20 === 0) info(`still waiting for Vite on port ${VITE_PORT}...`);
     await sleep(1000);
   }
-  let tail = "(no log)";
-  try {
-    tail = fs.readFileSync(path.join(WORK_DIR, "vite.log"), "utf8").split("\n").slice(-25).join("\n");
-  } catch {
-    /* keep the placeholder */
-  }
-  console.error(`[e2e] ERROR: Vite did not answer on ${VITE_PORT}. vite.log:\n${tail}`);
-  await cleanup(1);
+  await failWithLog("vite", `Vite did not answer on port ${VITE_PORT} within ${VITE_READY_TIMEOUT_MS / 1000}s`);
 }
 
 // ── Test fixtures ────────────────────────────────────────────────────────────
