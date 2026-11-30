@@ -295,14 +295,16 @@ jobs:
       - name: Build app (debug, wdio feature)
         run: cargo build --workspace --features scout-mib-browser/wdio
 
-      # The two pure crates have no GUI dependency, so their tests run
-      # everywhere: MIB parsing and SNMP wire behavior on Windows and macOS is
-      # coverage the Linux suite cannot provide, for about a minute.
+      # The pure crates and the app crate's unit tests have no GUI dependency, so
+      # they run everywhere: MIB parsing, SNMP wire behavior, config path
+      # resolution and log rotation on Windows and macOS is coverage the Linux
+      # suite cannot provide (the first Windows run found two path bugs this
+      # way), for about a minute.
       # --no-fail-fast: the first Windows run stopped at the first failing test
       # binary, so everything after it stayed unmeasured. One round trip should
       # name every platform failure.
-      - name: Test the pure crates on this platform
-        run: cargo test -p scout-mib -p scout-snmp --no-fail-fast
+      - name: Test the crates on this platform
+        run: cargo test -p scout-mib -p scout-snmp -p scout-mib-browser --no-fail-fast
 
       # if: always(): the pure-crate step above is a separate signal, and the
       # smoke run is the only platform proof this lane produces. A parsing
