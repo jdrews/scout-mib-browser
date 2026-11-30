@@ -203,3 +203,109 @@ jobs:
           name: e2e-failure-logs
           path: e2e-failure-logs/
           if-no-files-found: ignore
+
+  # Cross-platform smoke (Tier 1 of docs/scratch/2026-11-29-cross-platform-verification.md).
+  #
+  # The Linux job above proves the logic. This proves the app RUNS on the other
+  # two shipping platforms: the binary cargo builds there starts, paints in the
+  # platform's own webview (WebView2 / WKWebView), reads its config from
+  # %LOCALAPPDATA% / ~/Library/Application Support, and completes a walk against
+  # a live agent. Six specs (wdio.smoke.conf.mjs), three mock agents, no Xvfb.
+  #
+  # Advisory by design: the repo ruleset requires no status checks, so a red
+  # lane here does not block a merge. Graduate it to a required check after 10
+  # consecutive greens on main, the bar the Linux suite used.
+  #
+  # Why hosted runners + the embedded WebDriver provider:
+  # - tauri-plugin-wdio-webdriver is an in-app WebDriver server (compiled in
+  #   behind the `wdio` cargo feature), so no msedgedriver is involved. WebView2
+  #   150+ ignores the debug-port flag on an elevated host and GitHub's Windows
+  #   runners run as admin, which breaks the external-driver path
+  #   (tauri-apps/wry#1782). The embedded provider is immune: it is in-process.
+  # - Hosted runners are free and unlimited for a public repo, macOS included.
+  #   There is no hosted Windows 11 image: windows-latest is Server 2025, close
+  #   to Windows 11 for WebView2 and Win32 behavior, not the same shell.
+  #
+  # No tauri-driver install here (the Linux job installs one only to silence a
+  # per-spec environment diagnostic; the embedded provider is what runs).
+  e2e-smoke:
+    name: E2E Smoke (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows
+            runner: windows-latest
+          - label: macOS
+            runner: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+
+      # The mock SNMP agents are Python (snmpsim). setup-python gives a known
+      # interpreter on every OS in the matrix; the harness resolves it per
+      # platform (`python` on Windows, `python3` elsewhere).
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      # pysmi is a runtime dep of snmpsim's responder that its metadata does not
+      # declare; without it the agent cannot start (see the Linux job).
+      # python-xlib is deliberately absent: it belongs to system-log.spec.ts,
+      # which is Linux-only and not part of the smoke subset.
+      - name: Install e2e Python deps
+        run: python -m pip install snmpsim pysmi
+
+      # Same build caching as the release legs, which are the proven recipe for
+      # compiling this workspace on Windows and macOS. sccache ships with the
+      # Windows image; the macOS image needs it from Homebrew.
+      - name: Install sccache (macOS)
+        if: runner.os == 'macOS'
+        run: brew install sccache
+
+      - name: Enable sccache
+        shell: bash
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+
+      - run: npm ci
+
+      # Debug build with the embedded WebDriver server; the app loads its
+      # frontend from the Vite dev server the harness starts.
+      - name: Build app (debug, wdio feature)
+        run: cargo build --workspace --features scout-mib-browser/wdio
+
+      - name: Run E2E smoke
+        env:
+          WDIO_LOG_LEVEL: error
+        run: npm run test:e2e:smoke
+
+      # On failure: the agent/vite/app logs (the harness copies them, including
+      # the app's own System Log, whose banner line names the version and the
+      # OS-arch the binary really ran as) plus the boot screenshot.
+      - name: Upload smoke artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-smoke-${{ matrix.label }}
+          path: |
+            e2e-failure-logs/
+            logs/
+            docs/ux/
+          if-no-files-found: ignore
