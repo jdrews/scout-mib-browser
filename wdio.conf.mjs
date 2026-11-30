@@ -1,3 +1,9 @@
+import { appBinaryPath } from './test/support/platform.mjs';
+
+// The app binary cargo produces for this platform (`.exe` on Windows). The
+// embedded WebDriver provider runs it directly, so macOS needs no .app bundle.
+const app = appBinaryPath();
+
 export const config = {
   runner: 'local',
   specs: ['./test/specs/**/*.spec.ts'],
@@ -6,7 +12,7 @@ export const config = {
     [
       '@wdio/tauri-service',
       {
-        appBinaryPath: './target/debug/scout-mib-browser',
+        appBinaryPath: app,
         driverProvider: 'embedded',
         captureBackendLogs: true,
         captureFrontendLogs: true,
@@ -19,7 +25,7 @@ export const config = {
     {
       browserName: 'tauri',
       'tauri:options': {
-        application: './target/debug/scout-mib-browser',
+        application: app,
       },
     },
   ],

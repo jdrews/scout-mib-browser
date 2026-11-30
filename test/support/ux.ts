@@ -3,6 +3,7 @@ import path from "path";
 import { execFileSync } from "child_process";
 import { createRequire } from "module";
 import { fileURLToPath } from "url";
+import { isLinux, platformKey, scoutConfigDir } from "./platform.mjs";
 import { waitForAppReady } from "./helpers";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -33,10 +34,23 @@ export function writeJson(name: string, data: unknown): string {
  * ImageMagick `import` against the Xvfb display inherited from xvfb-run. This
  * reads ground truth, not the driver's lagging grab. Falls back to the driver
  * capture if DISPLAY is unset or `import` fails.
+ *
+ * Off Linux there is no X server and no tearing: the driver capture is used
+ * directly (the cross-platform smoke lane takes its screenshot this way).
  */
 export async function shot(name: string): Promise<string> {
   const p = path.join(uxDir(), `${name}.png`);
   await browser.pause(400); // let in-flight repaints finish
+  if (!isLinux) {
+    // Windows (WebView2) and macOS (WKWebView) screenshot through their native
+    // webview APIs, so the driver's capture is ground truth there. The tearing
+    // that made Linux bypass the driver is a WebKitGTK compositing defect, and
+    // there is no X framebuffer to grab off.
+    const b64 = await browser.takeScreenshot();
+    fs.writeFileSync(p, Buffer.from(b64, "base64"));
+    console.log(`[ux] screenshot ${path.basename(p)} (driver, ${platformKey})`);
+    return p;
+  }
   const display = process.env.DISPLAY;
   if (display) {
     try {
@@ -70,13 +84,14 @@ export async function shot(name: string): Promise<string> {
  * AuthFailure(SecurityNotReady) — so every fresh window starts from the seed.
  */
 export function resetTargetConfig(): void {
-  const base = process.env.XDG_CONFIG_HOME || path.join(process.env.HOME || "", ".config");
-  const dir = path.join(base, "scout");
+  const dir = scoutConfigDir();
   fs.mkdirSync(dir, { recursive: true });
+  // TOML literal string (single quotes): a Windows repo root contains
+  // backslashes, which a basic string would read as escape sequences.
   fs.writeFileSync(
     path.join(dir, "config.toml"),
     `[mib]
-directories = ["${REPO_ROOT}/test/mibs"]
+directories = ['${REPO_ROOT}/test/mibs']
 
 [target]
 community = "public"

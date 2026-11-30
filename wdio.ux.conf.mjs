@@ -3,6 +3,12 @@
 // N-times timing loops — never affects the CI feature baseline. Same embedded
 // Tauri driver; one shared app instance across the ux spec files (they are
 // order-aware: numeric prefixes, each spec reloads for a clean baseline).
+// Linux-only by convention: its screenshots come from the X framebuffer
+// (test/support/ux.ts shot()).
+import { appBinaryPath } from './test/support/platform.mjs';
+
+const app = appBinaryPath();
+
 export const config = {
   runner: 'local',
   specs: ['./test/specs-ux/**/*.spec.ts'],
@@ -11,7 +17,7 @@ export const config = {
     [
       '@wdio/tauri-service',
       {
-        appBinaryPath: './target/debug/scout-mib-browser',
+        appBinaryPath: app,
         driverProvider: 'embedded',
         captureBackendLogs: true,
         captureFrontendLogs: true,
@@ -24,7 +30,7 @@ export const config = {
     {
       browserName: 'tauri',
       'tauri:options': {
-        application: './target/debug/scout-mib-browser',
+        application: app,
       },
     },
   ],

@@ -105,6 +105,15 @@ The community name is always "public" (v2c).
         default="0.0.0.0",
         help="Bind address (default: 0.0.0.0)",
     )
+    parser.add_argument(
+        "--cache-dir",
+        default=None,
+        help=(
+            "snmpsim cache dir (default: <temp>/snmpsim). The e2e harness passes "
+            "one shared, pre-created directory: concurrent responders race on "
+            "makedirs() of the default path and the losers exit before listening."
+        ),
+    )
 
     args = parser.parse_args()
 
@@ -129,19 +138,37 @@ The community name is always "public" (v2c).
         "--agent-udpv4-endpoint", f"{args.host}:{args.port}",
         "--log-level", "info",
     ]
+    if args.cache_dir:
+        cmd += ["--cache-dir", args.cache_dir]
+    # Module form: the console script is a pip shim in a bin/Scripts directory
+    # that is not always on PATH (CI Python installs are the usual case).
+    module_cmd = [sys.executable, "-m", "snmpsim.commands.responder"] + cmd[1:]
 
     print(f"Starting snmpsim:")
     print(f"  Recording : {args.rec_file}")
     print(f"  Data file : {data_file}")
     print(f"  Address   : {args.host}:{args.port}")
     print(f"  Community : {args.community} (v2c)")
+    if args.cache_dir:
+        print(f"  Cache dir : {args.cache_dir}")
     print()
 
     try:
         proc = subprocess.run(cmd)
     except FileNotFoundError:
-        print("snmpsim-command-responder not found in PATH.", file=sys.stderr)
-        return 1
+        print(
+            "snmpsim-command-responder not found in PATH; retrying as a module.",
+            file=sys.stderr,
+        )
+        try:
+            proc = subprocess.run(module_cmd)
+        except FileNotFoundError:
+            print(
+                "snmpsim.commands.responder is not importable. Install with:\n"
+                "  pip install snmpsim",
+                file=sys.stderr,
+            )
+            return 1
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 

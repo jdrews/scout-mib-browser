@@ -1,0 +1,495 @@
+#!/usr/bin/env node
+/**
+ * E2E test harness (feature suite, cross-platform smoke lane, UX assessment suite).
+ *
+ * Usage: node scripts/e2e-harness.mjs [wdio-config] [--agents full|smoke|primary]
+ *                                     [extra wdio args...]
+ *        (default config: wdio.conf.mjs; `--spec test/specs/foo.spec.ts` runs
+ *         a single spec file)
+ *
+ * Lifecycle (everything torn down on exit, success or failure):
+ *   1. Isolate the app's config dir and seed scout/config.toml (curated test
+ *      MIBs + the local mock agent) so a run never touches the developer's
+ *      own config.
+ *   2. Start the mock SNMP agents.
+ *   3. Start Vite on port 5173 (the app's devUrl).
+ *   4. Run WDIO: under Xvfb on Linux, directly on Windows/macOS.
+ *
+ * Node (not bash) so the same harness runs on all three platforms. The three
+ * things that differ, and how this file handles them:
+ * - Config location. Linux isolates via XDG_CONFIG_HOME, macOS via HOME (dirs
+ *   prefers $HOME). Windows cannot: SHGetKnownFolderPath ignores a rewritten
+ *   %LOCALAPPDATA%, so the seed goes to the real per-user path and any config
+ *   that was already there is restored on exit.
+ * - Display: xvfb-run wraps the run on Linux; Windows and macOS have a real
+ *   window server on a CI runner and need nothing.
+ * - Readiness probes: `snmpget` (net-snmp) is absent on Windows, so agents are
+ *   probed with scripts/snmp-probe.py (pysnmp, already a snmpsim dependency).
+ */
+import { spawn, spawnSync } from "child_process";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { fileURLToPath } from "url";
+import {
+  appBinaryPath,
+  isLinux,
+  isMacOS,
+  isWindows,
+  npxCommand,
+  platformKey,
+  scoutConfigDir,
+} from "../test/support/platform.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(HERE, "..");
+
+const info = (msg) => console.log(`[e2e] ${msg}`);
+const warn = (msg) => console.warn(`[e2e] ${msg}`);
+const die = (msg) => {
+  console.error(`[e2e] ERROR: ${msg}`);
+  process.exit(1);
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const envNum = (name, fallback) => Number(process.env[name] || fallback);
+
+// ── Arguments ────────────────────────────────────────────────────────────────
+const argv = process.argv.slice(2);
+const harnessFlags = [];
+const wdioArgs = [];
+for (let i = 0; i < argv.length; i++) {
+  if (argv[i] === "--agents") {
+    harnessFlags.push(["agents", argv[++i]]);
+    continue;
+  }
+  if (argv[i].startsWith("--agents=")) {
+    harnessFlags.push(["agents", argv[i].slice("--agents=".length)]);
+    continue;
+  }
+  wdioArgs.push(argv[i]);
+}
+const WDIO_CONFIG = wdioArgs.shift() || "wdio.conf.mjs";
+const AGENTS_MODE =
+  Object.fromEntries(harnessFlags).agents || process.env.E2E_AGENTS || "full";
+
+// ── Ports ────────────────────────────────────────────────────────────────────
+const AGENT_PORT = envNum("E2E_AGENT_PORT", 11611);
+// Synthetic ifStackTable (multi-component index, 600 rows) for the table specs.
+const SYNTH_AGENT_PORT = envNum("E2E_SYNTH_AGENT_PORT", 11612);
+// Set-capable scalars (echo Sets, wrongValue rejections) for the Set specs.
+const SET_AGENT_PORT = envNum("E2E_SET_AGENT_PORT", 11613);
+// Binds UDP and never answers: the timeout specs need a peer only a per-request
+// deadline can end (launch-beta/28).
+const BLACKHOLE_PORT = envNum("E2E_BLACKHOLE_PORT", 11698);
+const VITE_PORT = 5173;
+
+// Which agents a run needs. The cross-platform smoke lane is the reason this
+// exists: fewer moving parts on a runner we cannot debug interactively.
+const AGENT_SETS = {
+  primary: ["agent"],
+  smoke: ["agent", "synth", "set"],
+  full: ["agent", "synth", "set", "blackhole"],
+};
+if (!AGENT_SETS[AGENTS_MODE]) {
+  die(`unknown --agents mode "${AGENTS_MODE}" (expected full|smoke|primary)`);
+}
+
+// ── Work dir and config isolation ────────────────────────────────────────────
+const WORK_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "scout-e2e-"));
+let configBackup = null;
+
+/**
+ * Points the app at a scratch config dir. Returns the `scout` directory to seed.
+ */
+function isolateConfig() {
+  if (isWindows) {
+    const dir = scoutConfigDir();
+    const file = path.join(dir, "config.toml");
+    fs.mkdirSync(dir, { recursive: true });
+    if (fs.existsSync(file)) {
+      configBackup = { file, copy: path.join(WORK_DIR, "config.toml.backup") };
+      fs.copyFileSync(file, configBackup.copy);
+      fs.rmSync(file);
+      warn(`existing config moved aside (restored on exit): ${file}`);
+    }
+    info(`config: Windows cannot isolate via env, seeding the real per-user path`);
+    return dir;
+  }
+  if (isMacOS) {
+    // dirs (the app) and Node both honor $HOME, so a temp HOME isolates the run.
+    const home = path.join(WORK_DIR, "home");
+    process.env.HOME = home;
+    return path.join(home, "Library", "Application Support", "scout");
+  }
+  const dir = path.join(WORK_DIR, "config");
+  process.env.XDG_CONFIG_HOME = dir;
+  return path.join(dir, "scout");
+}
+
+/** TOML literal string: no escape processing, so Windows backslashes stay as typed. */
+function tomlPath(p) {
+  if (p.includes("'")) die(`test fixture path contains a single quote: ${p}`);
+  return `'${p}'`;
+}
+
+function seedConfig(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  const target = `[target]
+community = "public"
+host = "127.0.0.1"
+port = ${AGENT_PORT}
+version = "v2c"
+
+[ui]
+# The credential-persistence specs exercise the opted-in posture; the
+# product default is off (launch-beta/04).
+save_credentials = true
+`;
+  // E2E_EMPTY_MIBS=1 seeds an empty [mib] section: the first-run posture where
+  // the backend's bundled-MIB fallback must take over (launch-beta/20).
+  const mib =
+    process.env.E2E_EMPTY_MIBS === "1"
+      ? `[mib]
+directories = []
+files = []
+`
+      : `[mib]
+directories = [${tomlPath(path.join(REPO_ROOT, "test", "mibs"))}]
+files = [${tomlPath(path.join(REPO_ROOT, "test", "mibs-extra", "EXTRA-MIB"))}]
+`;
+  const file = path.join(dir, "config.toml");
+  fs.writeFileSync(file, `# Written by scripts/e2e-harness.mjs for the e2e run.\n\n${mib}\n${target}`);
+  return file;
+}
+
+// ── Process bookkeeping ──────────────────────────────────────────────────────
+const children = [];
+
+/** Spawns a long-lived helper; stdout/stderr go to a per-run log file. */
+function start(name, cmd, args, { logFile, shell = false, inherit = false } = {}) {
+  const out = logFile ? fs.openSync(logFile, "w") : "inherit";
+  const child = spawn(cmd, args, {
+    cwd: REPO_ROOT,
+    env: process.env,
+    stdio: inherit ? "inherit" : ["ignore", out, out],
+    shell,
+    // Own process group on POSIX, so cleanup kills the whole tree (npx -> node
+    // -> the app). Windows has no process groups; cleanup uses taskkill /T.
+    detached: !isWindows,
+  });
+  if (logFile) {
+    fs.closeSync(out);
+  }
+  children.push({ name, pid: child.pid });
+  child.on("error", (e) => warn(`${name} spawn error: ${String(e).split("\n")[0]}`));
+  return child;
+}
+
+function stopAll() {
+  for (const { name, pid } of children) {
+    if (!pid) continue;
+    try {
+      if (isWindows) {
+        spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" });
+      } else {
+        process.kill(-pid, "SIGTERM");
+      }
+    } catch {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {
+        /* already gone */
+      }
+    }
+  }
+  // Linux: sweep leftovers from earlier runs on this machine (the bash harness
+  // did the same). PID kills cover everything on Windows/macOS, where a stray
+  // responder would also collide with a later run's port.
+  if (isLinux) {
+    for (const pattern of [
+      "snmpsim-command-responder",
+      "snmpsim.commands.responder",
+      "blackhole-agent.py",
+      "vite",
+    ]) {
+      spawnSync("pkill", ["-f", pattern], { stdio: "ignore" });
+    }
+  }
+}
+
+let cleaned = false;
+async function cleanup(code) {
+  if (cleaned) return;
+  cleaned = true;
+  info("cleaning up e2e environment...");
+  stopAll();
+  await sleep(500);
+  stopAll(); // SIGKILL pass for anything that ignored SIGTERM
+  if (configBackup) {
+    if (fs.existsSync(configBackup.copy)) fs.copyFileSync(configBackup.copy, configBackup.file);
+    info(`restored pre-existing config: ${configBackup.file}`);
+  }
+  fs.rmSync(WORK_DIR, { recursive: true, force: true });
+  process.exit(code);
+}
+
+// ── Python ───────────────────────────────────────────────────────────────────
+/** Resolves the interpreter: `python` on Windows, `python3` elsewhere, `py -3` last. */
+function resolvePython() {
+  const candidates = isWindows
+    ? [["python", []], ["python3", []], ["py", ["-3"]]]
+    : [["python3", []], ["python", []]];
+  for (const [cmd, pre] of candidates) {
+    const r = spawnSync(cmd, [...pre, "-c", "import sys; print(sys.version.split()[0])"], {
+      encoding: "utf8",
+    });
+    if (r.status === 0) {
+      return { cmd, pre, version: r.stdout.trim() };
+    }
+  }
+  die("no Python interpreter found. The e2e suite needs snmpsim: pip install snmpsim pysmi");
+}
+
+// ── Mock SNMP agents ─────────────────────────────────────────────────────────
+/** OIDs the readiness probe asks each agent for (must exist in its recording). */
+const PROBE_OIDS = {
+  agent: "1.3.6.1.2.1.1.5.0", // sysName.0
+  synth: "1.3.6.1.2.1.31.1.2.1.3.1.1", // ifStackTable row
+  set: "1.3.6.1.2.1.15433.1.0", // set-capable scalar
+};
+
+async function startAgents(py) {
+  const want = AGENT_SETS[AGENTS_MODE];
+  // snmpsim makedirs(confdir.cache) on startup and races when responders start
+  // concurrently: losers hit FileExistsError and exit before listening. One
+  // shared --cache-dir, created up front, makes every agent take the
+  // "already exists" path on all three platforms.
+  const cacheDir = path.join(WORK_DIR, "snmpsim");
+  fs.mkdirSync(cacheDir, { recursive: true });
+
+  const specs = [
+    { key: "agent", label: "mock SNMP agent", port: AGENT_PORT, rec: null },
+    {
+      key: "synth",
+      label: "synthetic ifStack agent",
+      port: SYNTH_AGENT_PORT,
+      rec: path.join("test", "snmprec", "synthetic-ifstack.snmprec"),
+    },
+    {
+      key: "set",
+      label: "set-capable agent",
+      port: SET_AGENT_PORT,
+      rec: path.join("test", "snmprec", "set-capable.snmprec"),
+    },
+  ];
+
+  for (const s of specs) {
+    if (!want.includes(s.key)) continue;
+    info(`starting ${s.label} on port ${s.port}...`);
+    const args = [
+      ...py.pre,
+      path.join(HERE, "snmpsim-test.py"),
+      "--port",
+      String(s.port),
+      "--cache-dir",
+      cacheDir,
+    ];
+    if (s.rec) args.push(path.join(REPO_ROOT, s.rec));
+    start(s.key, py.cmd, args, { logFile: path.join(WORK_DIR, `${s.key}-agent.log`) });
+  }
+
+  if (want.includes("blackhole")) {
+    info(`starting UDP black hole on port ${BLACKHOLE_PORT}...`);
+    start(
+      "blackhole",
+      py.cmd,
+      [...py.pre, path.join(HERE, "blackhole-agent.py"), String(BLACKHOLE_PORT)],
+      { logFile: path.join(WORK_DIR, "blackhole.log") },
+    );
+  }
+
+  for (const s of specs) {
+    if (!want.includes(s.key)) continue;
+    await probeAgent(s, py);
+  }
+}
+
+/**
+ * Waits until an agent answers an SNMP Get. Fast-fails with the agent's own log
+ * on the log, so "the agent did not come up" names a cause instead of a timeout.
+ */
+async function probeAgent(spec, py) {
+  const probe = path.join(HERE, "snmp-probe.py");
+  for (let i = 1; i <= 30; i++) {
+    const r = spawnSync(
+      py.cmd,
+      [
+        ...py.pre,
+        probe,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(spec.port),
+        "--oid",
+        PROBE_OIDS[spec.key],
+        "--timeout",
+        "2",
+      ],
+      { encoding: "utf8" },
+    );
+    if (r.status === 0) {
+      info(`${spec.key} agent answered (${r.stdout.trim()})`);
+      return;
+    }
+    if (r.status === 2) {
+      // Probe unusable (pysnmp missing or its API moved): the bash harness's
+      // fixed grace period, never worse than the old behavior.
+      warn(`SNMP probe unavailable (${r.stderr.trim()}); waiting 3s instead`);
+      await sleep(3000);
+      return;
+    }
+    await sleep(1000);
+  }
+  const log = path.join(WORK_DIR, `${spec.key}-agent.log`);
+  let tail = "(no log)";
+  try {
+    tail = fs.readFileSync(log, "utf8").split("\n").slice(-25).join("\n");
+  } catch {
+    /* keep the placeholder */
+  }
+  console.error(`[e2e] ERROR: ${spec.label} did not answer on ${spec.port}. ${log}:\n${tail}`);
+  await cleanup(1);
+}
+
+// ── Vite ─────────────────────────────────────────────────────────────────────
+async function startVite() {
+  info(`starting Vite dev server on port ${VITE_PORT}...`);
+  start("vite", npxCommand, ["vite", "--port", String(VITE_PORT)], {
+    logFile: path.join(WORK_DIR, "vite.log"),
+    shell: isWindows,
+  });
+  for (let i = 1; i <= 30; i++) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${VITE_PORT}`, {
+        signal: AbortSignal.timeout(1000),
+      });
+      if (res.status < 500) {
+        info("Vite is ready");
+        return;
+      }
+    } catch {
+      /* not up yet */
+    }
+    await sleep(1000);
+  }
+  let tail = "(no log)";
+  try {
+    tail = fs.readFileSync(path.join(WORK_DIR, "vite.log"), "utf8").split("\n").slice(-25).join("\n");
+  } catch {
+    /* keep the placeholder */
+  }
+  console.error(`[e2e] ERROR: Vite did not answer on ${VITE_PORT}. vite.log:\n${tail}`);
+  await cleanup(1);
+}
+
+// ── Test fixtures ────────────────────────────────────────────────────────────
+function ensureTestMibs() {
+  const needed = [
+    path.join("test", "mibs", "BROKEN-MIB"),
+    path.join("test", "mibs-extra", "EXTRA-MIB"),
+  ];
+  if (needed.every((f) => fs.existsSync(path.join(REPO_ROOT, f)))) return;
+  info("test/mibs incomplete: running prepare-test-mibs.sh...");
+  const r = spawnSync("bash", [path.join(HERE, "prepare-test-mibs.sh")], {
+    cwd: REPO_ROOT,
+    stdio: "inherit",
+  });
+  if (r.status !== 0 || r.error) {
+    die(
+      "test MIB fixtures are missing and scripts/prepare-test-mibs.sh could not run " +
+        "(it needs bash and the vendored references/ireasoning MIBs).",
+    );
+  }
+}
+
+// ── Failure artifacts ────────────────────────────────────────────────────────
+/** Copies everything that explains a failure into e2e-failure-logs/ (CI uploads it). */
+function preserveFailureLogs() {
+  const dest = path.join(REPO_ROOT, "e2e-failure-logs");
+  fs.mkdirSync(dest, { recursive: true });
+  const sources = [];
+  for (const f of fs.readdirSync(WORK_DIR)) {
+    if (f.endsWith(".log")) sources.push(path.join(WORK_DIR, f));
+  }
+  // The app's own System Log: the startup banner line in it names the version
+  // and the OS-arch the binary really ran as, which is the first thing to know
+  // when a Windows or macOS lane goes red.
+  try {
+    for (const f of fs.readdirSync(scoutConfigDir())) {
+      if (f.startsWith("scout.log.")) sources.push(path.join(scoutConfigDir(), f));
+    }
+  } catch {
+    /* config dir absent: the app never started */
+  }
+  for (const src of sources) {
+    try {
+      fs.copyFileSync(src, path.join(dest, path.basename(src)));
+    } catch {
+      /* best effort */
+    }
+  }
+  info(`E2E failed; logs saved to ${dest}`);
+}
+
+// ── Main ─────────────────────────────────────────────────────────────────────
+async function main() {
+  const py = resolvePython();
+  const binary = path.join(REPO_ROOT, appBinaryPath());
+  info(`platform=${platformKey} node=${process.version} python=${py.version}`);
+  info(`work dir: ${WORK_DIR}`);
+  info(`agents=${AGENTS_MODE} wdio config=${WDIO_CONFIG}`);
+  info(`app binary: ${binary}${fs.existsSync(binary) ? "" : "  <-- MISSING (cargo build --features scout-mib-browser/wdio)"}`);
+
+  ensureTestMibs();
+  const seeded = seedConfig(isolateConfig());
+  info(`seeded config: ${seeded}`);
+
+  await startAgents(py);
+  await startVite();
+
+  info(`running E2E tests (wdio config: ${WDIO_CONFIG})...`);
+  const code = await new Promise((resolve) => {
+    const cmd = isLinux ? "xvfb-run" : npxCommand;
+    // The Tauri window is 1200x800, so the Xvfb screen must be at least that
+    // large: pointer input is clamped to the screen edge otherwise. The UX
+    // suite exports a larger value for unclipped screenshots.
+    const args = isLinux
+      ? [
+          "--auto-servernum",
+          "-s",
+          `-screen 0 ${process.env.E2E_XVFB_SCREEN || "1280x900"}x24`,
+          npxCommand,
+          "wdio",
+          "run",
+          WDIO_CONFIG,
+          ...wdioArgs,
+        ]
+      : ["wdio", "run", WDIO_CONFIG, ...wdioArgs];
+    const child = start("wdio", cmd, args, { shell: isWindows && !isLinux, inherit: true });
+    child.on("close", (c) => resolve(c ?? 1));
+  });
+
+  if (code !== 0) preserveFailureLogs();
+  await cleanup(code);
+}
+
+for (const sig of ["SIGINT", "SIGTERM"]) {
+  process.on(sig, () => {
+    void cleanup(130);
+  });
+}
+
+main().catch(async (e) => {
+  console.error(`[e2e] ERROR: ${e && e.stack ? e.stack : String(e)}`);
+  await cleanup(1);
+});
