@@ -298,10 +298,17 @@ jobs:
       # The two pure crates have no GUI dependency, so their tests run
       # everywhere: MIB parsing and SNMP wire behavior on Windows and macOS is
       # coverage the Linux suite cannot provide, for about a minute.
+      # --no-fail-fast: the first Windows run stopped at the first failing test
+      # binary, so everything after it stayed unmeasured. One round trip should
+      # name every platform failure.
       - name: Test the pure crates on this platform
-        run: cargo test -p scout-mib -p scout-snmp
+        run: cargo test -p scout-mib -p scout-snmp --no-fail-fast
 
+      # if: always(): the pure-crate step above is a separate signal, and the
+      # smoke run is the only platform proof this lane produces. A parsing
+      # failure on Windows must not hide whether the app itself ran there.
       - name: Run E2E smoke
+        if: always()
         env:
           WDIO_LOG_LEVEL: error
         run: npm run test:e2e:smoke

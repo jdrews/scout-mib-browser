@@ -565,7 +565,11 @@ impl Resolver {
         files: &[String],
     ) -> LoadPlan {
         // Collect candidate files across all directories, deduped by path.
+        // `present` is keyed by the path as configured (the UI shows it, and
+        // `unload_mibs_by_paths` looks modules up by it); `by_key` dedupes on
+        // the resolved path, so one file cannot enter twice under two spellings.
         let mut present: BTreeMap<String, (PathBuf, FileStamp)> = BTreeMap::new();
+        let mut by_key: HashMap<String, String> = HashMap::new();
         for dir_str in directories {
             let dir = Path::new(dir_str);
             if !dir.is_dir() {
@@ -579,18 +583,15 @@ impl Resolver {
 
             for path in files {
                 match file_stamp(&path) {
-                    Some(stamp) => {
-                        present
-                            .entry(path.to_string_lossy().to_string())
-                            .or_insert_with(|| (path, stamp));
-                    }
+                    Some(stamp) => Self::remember_candidate(&mut present, &mut by_key, path, stamp),
                     None => warn!("Cannot stat MIB file: {}", path.display()),
                 }
             }
         }
 
         // Explicit files join the same candidate set; a file that also lives in
-        // a configured directory dedupes by path (or_insert keeps the first).
+        // a configured directory dedupes to one entry (the directory spelling
+        // wins, directories being scanned first).
         for file_str in files {
             let path = Path::new(file_str);
             if !path.is_file() {
@@ -599,9 +600,7 @@ impl Resolver {
             }
             match file_stamp(path) {
                 Some(stamp) => {
-                    present
-                        .entry(file_str.to_string())
-                        .or_insert_with(|| (path.to_path_buf(), stamp));
+                    Self::remember_candidate(&mut present, &mut by_key, path.to_path_buf(), stamp);
                 }
                 None => warn!("Cannot stat MIB file: {}", path.display()),
             }
@@ -624,6 +623,56 @@ impl Resolver {
             entries,
             present: present.into_iter().map(|(p, (_, s))| (p, s)).collect(),
         }
+    }
+
+    /// Adds one candidate to the deduped set. First spelling wins, so a file
+    /// listed explicitly that also lives in a scanned directory keeps its
+    /// directory path: that is the path the settings UI shows for it.
+    fn remember_candidate(
+        present: &mut BTreeMap<String, (PathBuf, FileStamp)>,
+        by_key: &mut HashMap<String, String>,
+        path: PathBuf,
+        stamp: FileStamp,
+    ) {
+        let key = Self::path_key(&path);
+        if by_key
+            .insert(key, path.to_string_lossy().to_string())
+            .is_some()
+        {
+            return;
+        }
+        present.insert(path.to_string_lossy().to_string(), (path, stamp));
+    }
+
+    /// Comparison key for one MIB path: the path as the filesystem resolves it.
+    ///
+    /// The same file reaches the resolver under more than one spelling, and on
+    /// Windows the spellings differ in ways string comparison cannot see. A
+    /// hand-edited config writes `mibs/IF-MIB` (forward slashes are legal in a
+    /// Win32 path), the directory scan yields `mibs\IF-MIB`, and a config
+    /// written by a POSIX tool may carry `..` segments. Comparing the strings
+    /// counted such a file twice, so its module loaded twice and appeared twice
+    /// in the MIB list (the first Windows smoke-lane run, `left: 2, right: 1`).
+    ///
+    /// `canonicalize` is what makes the comparison mean identity: it resolves
+    /// separators, `.`/`..`, symlinks, mount points and the on-disk letter case,
+    /// and it leaves a case-sensitive volume (Windows Dev Drive, APFS case
+    /// sensitive) distinguishing `Foo` from `foo`, as it should. Only the
+    /// verbatim-path prefix Windows adds is trimmed, since it is not part of the
+    /// location. Used for comparison only: `loaded_files` keeps the path as
+    /// configured, which the UI shows and `unload_mibs_by_paths` looks up.
+    fn path_key(path: &Path) -> String {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut text = resolved.to_string_lossy().to_string();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            text = format!(r"\\{rest}");
+        } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+            text = rest.to_string();
+        }
+        if cfg!(windows) {
+            text = text.replace('\\', "/");
+        }
+        text
     }
 
     /// Applies a scan+parse plan: merges freshly parsed entries into the
@@ -2516,6 +2565,28 @@ END
             .filter(|m| m.mib_name == "A-MIB")
             .count();
         assert_eq!(count, 1, "deduped by path");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_dedupes_paths_that_differ_only_in_spelling() {
+        // The same file, spelled two ways. Config files are hand-edited, so a
+        // `files` entry arrives as `mibs/IF-MIB` (forward slash, which Windows
+        // accepts) or with a `..` segment, while the directory scan yields
+        // `mibs\IF-MIB`. Comparing the strings sees two files and loads the
+        // module twice: the first run of the Windows smoke lane failed here
+        // (left: 2, right: 1). The comparison key has to be the resolved path.
+        let (dirs, _files, tmp) = load_fixture("dedup_spelling");
+        let spelled = format!("{}/dir-a/../dir-a/A-MIB", tmp.display());
+        let mut resolver = Resolver::default();
+        resolver.load(&dirs, &[spelled]);
+
+        let count = resolver
+            .loaded_mibs()
+            .iter()
+            .filter(|m| m.mib_name == "A-MIB")
+            .count();
+        assert_eq!(count, 1, "one entry per file, whatever the spelling");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
