@@ -181,8 +181,13 @@ pub fn init_logging() -> Result<LogBuffer, String> {
 }
 
 /// Returns the config directory path (`~/.config/scout`).
+///
+/// Delegates to [`crate::config::config_dir`]: the System Log viewer reads the
+/// file the appender writes, and the e2e suite reads both from one directory,
+/// so the two must never resolve the path independently. They did, and Windows
+/// is where the two answers differ (`AppData\Roaming` versus `AppData\Local`).
 pub fn config_dir() -> PathBuf {
-    dirs::config_dir().unwrap_or_default().join("scout")
+    crate::config::config_dir()
 }
 
 /// Parses a single line from the rotating scout.log file into a LogEntry.

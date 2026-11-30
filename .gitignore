@@ -39,6 +39,9 @@ src/dist/
 # svelte-check cache
 .svelte-check/
 
+# Python bytecode from the e2e helper scripts
+__pycache__/
+
 # WDIO test logs
 logs/
 scout-backend-logs

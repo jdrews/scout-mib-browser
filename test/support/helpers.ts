@@ -1,5 +1,6 @@
 import fs from "fs";
 import path from "path";
+import { scoutConfigFile } from "./platform.mjs";
 
 export const AGENT_HOST = "127.0.0.1";
 /** Primary mock agent (pinned linux-full-walk recording). */
@@ -22,10 +23,14 @@ export async function restoreTargetPort(): Promise<void> {
   await setTargetPort(AGENT_PORT);
 }
 
-/** Path to the isolated config file (the harness exports XDG_CONFIG_HOME). */
+/**
+ * Path to the isolated config file. The harness isolates the run (temp
+ * XDG_CONFIG_HOME on Linux, temp HOME on macOS; Windows cannot be isolated, see
+ * scripts/e2e-harness.mjs) and seeds the file the app really opens, which is
+ * what test/support/platform.mjs resolves per platform.
+ */
 export function configFilePath(): string {
-  const base = process.env.XDG_CONFIG_HOME || path.join(process.env.HOME || "", ".config");
-  return path.join(base, "scout", "config.toml");
+  return scoutConfigFile();
 }
 
 /** Reads the isolated scout/config.toml written by the app. */

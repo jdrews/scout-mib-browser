@@ -522,11 +522,26 @@ fn is_default_splitter_v(v: &f64) -> bool {
 
 /// Resolves the full path to `~/.config/scout/config.toml`.
 pub fn config_path() -> PathBuf {
-    let config_dir = dirs::config_local_dir()
+    config_dir().join(CONFIG_FILE)
+}
+
+/// The directory the app keeps its files in: `config.toml` and the rotating
+/// `scout.log.*`.
+///
+/// One function on purpose, and it is the only place that asks the OS.
+/// `log.rs` used `dirs::config_dir()` while this module used
+/// `dirs::config_local_dir()`, and on Windows those are two different
+/// directories (`AppData\Roaming` versus `AppData\Local`), so the app wrote its
+/// config and its log to separate places. Linux and macOS answer both calls
+/// with the same directory, which is why only the Windows smoke lane saw it.
+///
+/// Local is the right side to land on: logs must not ride a roaming profile,
+/// and moving this function would move existing users' config.
+pub fn config_dir() -> PathBuf {
+    dirs::config_local_dir()
         .or_else(dirs::config_dir)
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(CONFIG_DIR);
-    config_dir.join(CONFIG_FILE)
+        .join(CONFIG_DIR)
 }
 
 // ── Builder helpers ──────────────────────────────────────────────────────────
@@ -1045,6 +1060,23 @@ mod tests {
     /// Helper to build config from a temporary directory.
     fn test_config_path(dir: &std::path::Path) -> PathBuf {
         dir.join(CONFIG_FILE)
+    }
+
+    #[test]
+    fn log_dir_is_the_config_dir() {
+        // The System Log viewer and the appender resolve the log through
+        // log::config_dir(); the e2e suite reads config.toml and scout.log.*
+        // from one directory. On Windows the two modules asked the OS
+        // separately and got two answers, Roaming and Local, so config.toml
+        // landed in AppData\Local while scout.log landed in AppData\Roaming.
+        // Linux and macOS return the same directory for both calls: this test
+        // is a guard for a platform the Linux suite cannot see.
+        assert_eq!(
+            crate::log::config_dir(),
+            config_dir(),
+            "config and log must share one directory on every platform"
+        );
+        assert!(config_path().starts_with(config_dir()));
     }
 
     #[test]
