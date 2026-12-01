@@ -190,7 +190,7 @@ Three things differ per platform, and the harness is where they are handled:
 
 | | Linux | Windows | macOS |
 |---|---|---|---|
-| Config isolation | temp `XDG_CONFIG_HOME` | not isolatable: seeds the real `%LOCALAPPDATA%\scout` and restores any existing config on exit (`SHGetKnownFolderPath` ignores a rewritten `%LOCALAPPDATA%`) | temp `HOME` |
+| Config isolation | temp `XDG_CONFIG_HOME` | not isolatable: seeds the real `%LOCALAPPDATA%\scout`; an existing config is parked there as `config.toml.e2e-backup` and put back on exit, and a config the run seeded where the user had none is deleted (`SHGetKnownFolderPath` ignores a rewritten `%LOCALAPPDATA%`) | temp `HOME` |
 | Display | `xvfb-run` | none needed | none needed |
 | Agent readiness probe | `scripts/snmp-probe.py` (pysnmp) on all three; `snmpget` is absent off Linux | | |
 

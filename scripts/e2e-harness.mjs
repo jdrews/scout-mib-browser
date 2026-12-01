@@ -2,7 +2,7 @@
 /**
  * E2E test harness (feature suite, cross-platform smoke lane, UX assessment suite).
  *
- * Usage: node scripts/e2e-harness.mjs [wdio-config] [--agents full|smoke|primary]
+ * Usage: node scripts/e2e-harness.mjs [wdio-config] [--agents full|smoke]
  *                                     [extra wdio args...]
  *        (default config: wdio.conf.mjs; `--spec test/specs/foo.spec.ts` runs
  *         a single spec file)
@@ -19,8 +19,11 @@
  * things that differ, and how this file handles them:
  * - Config location. Linux isolates via XDG_CONFIG_HOME, macOS via HOME (dirs
  *   prefers $HOME). Windows cannot: SHGetKnownFolderPath ignores a rewritten
- *   %LOCALAPPDATA%, so the seed goes to the real per-user path and any config
- *   that was already there is restored on exit.
+ *   %LOCALAPPDATA%, so the seed goes to the real per-user path. Whatever was
+ *   there is moved aside, in that same directory, under
+ *   `config.toml.e2e-backup`, and put back on exit — beside the file rather
+ *   than in the temp dir, so a run killed before its exit handler leaves the
+ *   user's config recoverable instead of deleted.
  * - Display: xvfb-run wraps the run on Linux; Windows and macOS have a real
  *   window server on a CI runner and need nothing.
  * - Readiness probes: `snmpget` (net-snmp) is absent on Windows, so agents are
@@ -68,9 +71,11 @@ for (let i = 0; i < argv.length; i++) {
   }
   wdioArgs.push(argv[i]);
 }
-const WDIO_CONFIG = wdioArgs.shift() || "wdio.conf.mjs";
-const AGENTS_MODE =
-  Object.fromEntries(harnessFlags).agents || process.env.E2E_AGENTS || "full";
+// The wdio config is the first non-flag argument. `npm run test:e2e` bakes it
+// in ahead of any passthrough flag, so `-- --spec x` arrives behind it; a direct
+// `node scripts/e2e-harness.mjs --spec x` must not read `--spec` as the config.
+const WDIO_CONFIG = wdioArgs[0] && !wdioArgs[0].startsWith("-") ? wdioArgs.shift() : "wdio.conf.mjs";
+const AGENTS_MODE = Object.fromEntries(harnessFlags).agents || "full";
 
 // ── Ports ────────────────────────────────────────────────────────────────────
 const AGENT_PORT = envNum("E2E_AGENT_PORT", 11611);
@@ -86,17 +91,27 @@ const VITE_PORT = 5173;
 // Which agents a run needs. The cross-platform smoke lane is the reason this
 // exists: fewer moving parts on a runner we cannot debug interactively.
 const AGENT_SETS = {
-  primary: ["agent"],
   smoke: ["agent", "synth", "set"],
   full: ["agent", "synth", "set", "blackhole"],
 };
 if (!AGENT_SETS[AGENTS_MODE]) {
-  die(`unknown --agents mode "${AGENTS_MODE}" (expected full|smoke|primary)`);
+  die(`unknown --agents mode "${AGENTS_MODE}" (expected full|smoke)`);
 }
 
 // ── Work dir and config isolation ────────────────────────────────────────────
 const WORK_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "scout-e2e-"));
-let configBackup = null;
+/**
+ * Where a Windows run parks the user's real config while it seeds its own.
+ * Beside the file, not in WORK_DIR: the rename is atomic, and a run killed
+ * hard (SIGKILL, a runner timeout) has no exit handler — its backup then waits
+ * in the user's config dir, where a lost config gets looked for, instead of in
+ * a temp dir the next cleanup already deleted.
+ */
+const WINDOWS_BACKUP = "config.toml.e2e-backup";
+/** First line of the config this harness writes; how its own seed is recognized. */
+const SEED_MARKER = "# Written by scripts/e2e-harness.mjs for the e2e run.";
+/** What the run owes the user's config dir on exit; null when it never touched it. */
+let configRestore = null;
 
 /**
  * Points the app at a scratch config dir. Returns the `scout` directory to seed.
@@ -105,25 +120,53 @@ function isolateConfig() {
   if (isWindows) {
     const dir = scoutConfigDir();
     const file = path.join(dir, "config.toml");
+    const backup = path.join(dir, WINDOWS_BACKUP);
     fs.mkdirSync(dir, { recursive: true });
-    if (fs.existsSync(file)) {
-      configBackup = { file, copy: path.join(WORK_DIR, "config.toml.backup") };
-      fs.copyFileSync(file, configBackup.copy);
-      fs.rmSync(file);
-      warn(`existing config moved aside (restored on exit): ${file}`);
+    /** True when the file is this harness's own writing, recognized by its header. */
+    const isSeed = (p) => fs.existsSync(p) && fs.readFileSync(p, "utf8").startsWith(SEED_MARKER);
+
+    if (fs.existsSync(backup)) {
+      // An earlier run died before its exit handler, so the parked copy is the
+      // user's file. Put it back only when what occupies `file` now is that
+      // run's own seed (or nothing): a config the user wrote since is newer and
+      // wins, and the copy moves to a dated name instead of overwriting it.
+      if (!fs.existsSync(file) || isSeed(file)) {
+        warn(`stale ${WINDOWS_BACKUP} from an interrupted run: restoring it`);
+        fs.rmSync(file, { force: true });
+        fs.renameSync(backup, file);
+      } else {
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        warn(
+          `stale ${WINDOWS_BACKUP} from an interrupted run, and a newer config: ` +
+            `keeping the config, copy moved to ${backup}.${stamp}`,
+        );
+        fs.renameSync(backup, `${backup}.${stamp}`);
+      }
+    }
+    // Park the user's config, when there is one and it is theirs. An orphan seed
+    // — this harness's own writing with no parked copy beside it, from a run
+    // that was killed — is not preserved: the run that ends with nothing there
+    // is the one that leaves the directory as the user left it.
+    if (fs.existsSync(file) && !isSeed(file)) {
+      configRestore = { file, backup };
+      fs.renameSync(file, backup);
+      warn(`existing config moved aside (restored on exit): ${backup}`);
+    } else {
+      configRestore = { file, backup: null };
     }
     info(`config: Windows cannot isolate via env, seeding the real per-user path`);
     return dir;
   }
   if (isMacOS) {
     // dirs (the app) and Node both honor $HOME, so a temp HOME isolates the run.
-    const home = path.join(WORK_DIR, "home");
-    process.env.HOME = home;
-    return path.join(home, "Library", "Application Support", "scout");
+    process.env.HOME = path.join(WORK_DIR, "home");
+  } else {
+    process.env.XDG_CONFIG_HOME = path.join(WORK_DIR, "config");
   }
-  const dir = path.join(WORK_DIR, "config");
-  process.env.XDG_CONFIG_HOME = dir;
-  return path.join(dir, "scout");
+  // Ask platform.mjs where the app will now look, rather than spelling the
+  // per-OS layout out again: it mirrors config.rs, and a second copy of that
+  // rule is how a run ends up seeding a file the app never opens.
+  return scoutConfigDir();
 }
 
 /** TOML literal string: no escape processing, so Windows backslashes stay as typed. */
@@ -158,7 +201,7 @@ directories = [${tomlPath(path.join(REPO_ROOT, "test", "mibs"))}]
 files = [${tomlPath(path.join(REPO_ROOT, "test", "mibs-extra", "EXTRA-MIB"))}]
 `;
   const file = path.join(dir, "config.toml");
-  fs.writeFileSync(file, `# Written by scripts/e2e-harness.mjs for the e2e run.\n\n${mib}\n${target}`);
+  fs.writeFileSync(file, `${SEED_MARKER}\n\n${mib}\n${target}`);
   return file;
 }
 
@@ -231,6 +274,27 @@ function stopAll() {
   }
 }
 
+/**
+ * Puts the user's real config dir back exactly as the run found it: their file
+ * in place, this run's seed gone. Only Windows needs it — Linux and macOS seed
+ * a temp dir that leaves with WORK_DIR.
+ */
+function restoreConfig() {
+  if (!configRestore) return;
+  const { file, backup } = configRestore;
+  try {
+    fs.rmSync(file, { force: true }); // the config this run seeded
+    if (backup) {
+      fs.renameSync(backup, file);
+      info(`restored pre-existing config: ${file}`);
+    } else {
+      info(`removed the config this run seeded: ${file}`);
+    }
+  } catch (e) {
+    warn(`could not restore ${file}: ${String(e).split("\n")[0]}`);
+  }
+}
+
 let cleaned = false;
 async function cleanup(code) {
   if (cleaned) return;
@@ -239,10 +303,7 @@ async function cleanup(code) {
   stopAll();
   await sleep(500);
   stopAll(); // SIGKILL pass for anything that ignored SIGTERM
-  if (configBackup) {
-    if (fs.existsSync(configBackup.copy)) fs.copyFileSync(configBackup.copy, configBackup.file);
-    info(`restored pre-existing config: ${configBackup.file}`);
-  }
+  restoreConfig();
   fs.rmSync(WORK_DIR, { recursive: true, force: true });
   process.exit(code);
 }
