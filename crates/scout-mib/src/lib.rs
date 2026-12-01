@@ -662,7 +662,16 @@ impl Resolver {
     /// location. Used for comparison only: `loaded_files` keeps the path as
     /// configured, which the UI shows and `unload_mibs_by_paths` looks up.
     fn path_key(path: &Path) -> String {
-        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|e| {
+            // Comparison falls back to the spelling as written, which is exactly
+            // the behavior that loaded one file twice. Say so: a duplicate in
+            // the MIB list is the symptom, this is the cause.
+            warn!(
+                "Cannot canonicalize MIB path {}; dedup compares it as written: {e}",
+                path.display()
+            );
+            path.to_path_buf()
+        });
         let mut text = resolved.to_string_lossy().to_string();
         if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
             text = format!(r"\\{rest}");
