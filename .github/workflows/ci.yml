@@ -185,7 +185,7 @@ jobs:
         env:
           WDIO_LOG_LEVEL: error
           E2E_EMPTY_MIBS: "1"
-        run: bash scripts/test-e2e.sh wdio.conf.mjs --spec test/specs/bundled-mibs.spec.ts
+        run: npm run test:e2e -- --spec test/specs/bundled-mibs.spec.ts
 
       - name: Upload test logs on failure
         if: failure()
@@ -315,11 +315,15 @@ jobs:
           WDIO_LOG_LEVEL: error
         run: npm run test:e2e:smoke
 
-      # On failure: the agent/vite/app logs (the harness copies them, including
-      # the app's own System Log, whose banner line names the version and the
-      # OS-arch the binary really ran as) plus the boot screenshot.
-      - name: Upload smoke artifacts on failure
-        if: failure()
+      # if: always(): the boot screenshot and the JSON platform report are what a
+      # GREEN run produces (platform-boot.spec.ts writes them), and Tier 1
+      # promised a screenshot artifact per run — uploading only on failure leaves
+      # a green lane with nothing to point at. On failure this also carries the
+      # agent/vite/app logs the harness copies, including the app's own System
+      # Log, whose banner line names the version and the OS-arch the binary
+      # really ran as.
+      - name: Upload smoke artifacts
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: e2e-smoke-${{ matrix.label }}

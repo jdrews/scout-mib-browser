@@ -243,15 +243,24 @@ jobs:
       # sccache: cache per-crate compilations so a changed source only rebuilds
       # what actually changed. RUSTC_WRAPPER is what Swatinem/rust-cache looks
       # for to also cache the sccache dir (alongside target/ and the registry).
-      # sccache is preinstalled on the Windows runner; the macOS runner image
-      # lacks it, so install it via Homebrew (the Linux leg installs it via
-      # apt above). Without the binary, RUSTC_WRAPPER makes every cargo
-      # invocation fail with "No such file or directory".
+      # The macOS runner image lacks sccache, so install it via Homebrew (the
+      # Linux leg installs it via apt above). Without the binary, RUSTC_WRAPPER
+      # makes every cargo invocation fail with "No such file or directory".
       - name: Install sccache (macOS)
         if: runner.os == 'macOS'
         run: brew install sccache
 
+      # Windows gets no sccache: the image ships none, and the bash-syntax
+      # append below does nothing under PowerShell, which is the default shell
+      # there — so this step has never set the variable on a Windows leg, and
+      # every Windows release build has run without a compiler cache. (Found by
+      # the smoke lane's first run: `sccache ... program not found`.) Windows now
+      # relies on rust-cache's target/ dir, the heavy part anyway; installing
+      # sccache via Chocolatey would add a network dependency to every leg.
+      # `shell: bash` makes the append work on the legs that do have sccache.
       - name: Enable sccache
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
           echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"

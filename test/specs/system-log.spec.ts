@@ -1,5 +1,6 @@
 import { execFileSync } from "child_process";
 import { CHAIN_TO_SYSTEM, expandTo, go, selectTreeNode, waitForAppReady, waitForStatus } from "../support/helpers";
+import { isLinux } from "../support/platform.mjs";
 
 /**
  * Sends a REAL mouse-wheel notch to the X server via XTEST on the display
@@ -183,7 +184,16 @@ async function requireReady(): Promise<void> {
   }
 }
 
-describe("System log mouse scrolling", () => {
+/**
+ * The wheel block needs an X server: `xwheel` drives XTEST through python-Xlib,
+ * which exists only on Linux, and the display only exists under xvfb-run. Off
+ * Linux the block skips — a Windows or macOS run has no Xlib to miss and no
+ * display to aim at, and a skip says that while a failure hides it. The
+ * open/close block below is platform-neutral and runs everywhere.
+ */
+const describeX = isLinux ? describe : describe.skip;
+
+describeX("System log mouse scrolling", () => {
   before(async () => {
     await waitForAppReady();
     await requireReady();
