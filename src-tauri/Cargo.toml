@@ -7,8 +7,14 @@ license = "MIT"
 
 [dependencies]
 tauri = { version = "2", features = [] }
-tauri-plugin-wdio-webdriver = { version = "1", optional = true }
-tauri-plugin-wdio = { version = "1", optional = true }
+# Exact pins, not "1": the cross-platform e2e lane runs entirely on the embedded
+# WebDriver server the `wdio` feature compiles in, and upstream carries open
+# defects in exactly this area (docs/scratch/2026-11-29-cross-platform-
+# verification.md §7). Cargo.lock is not a pin — one `cargo update` moves it,
+# on the two platforms the Linux suite cannot see. Treat a bump as a coordinated
+# change: pin it here, then run all three lanes.
+tauri-plugin-wdio-webdriver = { version = "=1.2.0", optional = true }
+tauri-plugin-wdio = { version = "=1.2.0", optional = true }
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
