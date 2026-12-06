@@ -13,7 +13,7 @@ tauri = { version = "2", features = [] }
 # verification.md §7). Cargo.lock is not a pin — one `cargo update` moves it,
 # on the two platforms the Linux suite cannot see. Treat a bump as a coordinated
 # change: pin it here, then run all three lanes.
-tauri-plugin-wdio-webdriver = { version = "=1.2.0", optional = true }
+tauri-plugin-wdio-webdriver = { version = "=1.5.1", optional = true }
 tauri-plugin-wdio = { version = "=1.2.0", optional = true }
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
