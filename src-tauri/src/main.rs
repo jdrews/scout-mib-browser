@@ -1,3 +1,8 @@
+// Prevents the console window Windows allocates for console-subsystem
+// binaries. Release builds are GUI apps; `tauri dev` keeps its console
+// for logs. DO NOT REMOVE.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod config;
 mod log;
 
