@@ -27,7 +27,7 @@
     "@ai-hero/sandcastle": "^0.14.0",
     "@sveltejs/vite-plugin-svelte": "^7.3.2",
     "@tailwindcss/vite": "^4.3.3",
-    "@tauri-apps/cli": "^2.11.4",
+    "@tauri-apps/cli": "^2.13.0",
     "@testing-library/svelte": "^5.4.2",
     "@types/mocha": "^10.0.10",
     "@types/node": "^26.6.6",
