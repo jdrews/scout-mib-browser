@@ -41,6 +41,14 @@ cd "$workdir"
 # 1. Extract the AppImage payload -> ./squashfs-root/
 "$APPIMAGE" --appimage-extract >/dev/null
 
+# 1a. The payload is packed with restrictive directory modes (0700), and
+#     appimagetool's continuous builds since 2026-11 lint the AppDir and
+#     refuse to repack a world-unreadable tree ("nothing was changed and no
+#     AppImage was created"). Apply appimagetool's own recommended fix —
+#     world read/execute everywhere, AppRun executable — before re-packing.
+chmod -R a+rX squashfs-root
+chmod a+rx squashfs-root/AppRun
+
 # 2. Remove the bundled libwayland-*. They live in usr/lib/.
 #    If there is nothing to remove, the image is already correct: verify and
 #    exit without re-packing (keeps the step idempotent / a no-op when clean).
