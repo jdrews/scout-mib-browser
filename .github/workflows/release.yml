@@ -412,8 +412,11 @@ jobs:
             fi
             # `gh release upload` resolves by tag name (drafts included); it
             # does not accept a numeric release id. --repo is explicit so this
-            # works even if the checkout step is ever removed.
-            gh release upload --repo "$GITHUB_REPOSITORY" "${{ inputs.tag }}" "scout-mib-browser-${ver}-windows-${arch}.zip"
+            # works even if the checkout step is ever removed. --clobber so a
+            # re-dispatch against the existing draft replaces the asset from
+            # the previous run instead of failing with "asset under the same
+            # name already exists" (the documented re-dispatch semantics).
+            gh release upload --repo "$GITHUB_REPOSITORY" "${{ inputs.tag }}" "scout-mib-browser-${ver}-windows-${arch}.zip" --clobber
           fi
 
       # The Tauri bundler (linuxdeploy) auto-bundles libwayland alongside
@@ -522,7 +525,7 @@ jobs:
           # `gh release` commands resolve by tag name (drafts included); they
           # do not accept a numeric release id. This job has no checkout, so
           # pass --repo explicitly (gh release otherwise falls back to git).
-          gh release upload --repo "$GITHUB_REPOSITORY" "${{ inputs.tag }}" SHA256SUMS
+          gh release upload --repo "$GITHUB_REPOSITORY" "${{ inputs.tag }}" SHA256SUMS --clobber
           # --draft is a boolean flag, so publishing requires the equals form
           # (--draft=false); the space form leaves `false` as a stray positional
           # arg and fails with "accepts 1 arg(s), received 2".
