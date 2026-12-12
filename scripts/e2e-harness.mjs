@@ -322,7 +322,9 @@ function resolvePython() {
       return { cmd, pre, version: r.stdout.trim() };
     }
   }
-  die("no Python interpreter found. The e2e suite needs snmpsim: pip install snmpsim pysmi");
+  die(
+    "no Python interpreter found. The e2e suite needs snmpsim: pip install snmpsim pysmi cryptography",
+  );
 }
 
 // ── Mock SNMP agents ─────────────────────────────────────────────────────────
