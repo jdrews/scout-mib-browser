@@ -150,14 +150,23 @@ jobs:
       # - python-xlib: system-log.spec.ts sends real mouse-wheel events to the
       #   X server via `python3 -c "from Xlib import X, ..."`, so the `Xlib`
       #   module (from the `python-xlib` package) is required.
+      # - cryptography: snmpsim >=1.5 configures a default USM user ("simulator")
+      #   with privacy; without this package the responder logs
+      #   "privacy for USM user simulator requires the cryptography package"
+      #   and exits before binding its UDP endpoint. The Linux image ships it,
+      #   which is why only the Windows/macOS smoke lanes failed; install it
+      #   explicitly so no lane depends on the image's preinstalled set.
       # The --break-system-packages fallback covers PEP 668 runners.
       - name: Install e2e Python deps
         run: |
-          python3 -m pip install snmpsim pysmi python-xlib 2>/dev/null || python3 -m pip install --break-system-packages snmpsim pysmi python-xlib
+          python3 -m pip install snmpsim pysmi python-xlib cryptography 2>/dev/null || python3 -m pip install --break-system-packages snmpsim pysmi python-xlib cryptography
           # Verify the responder's full import chain works (this is what failed
           # with the missing pysmi) so any other undeclared dep is caught up
           # front instead of as an agent timeout.
           python3 -c "from snmpsim.commands.responder import main; print('responder import chain OK')"
+          # The USM privacy check above happens at responder startup, not
+          # import; verify the module the check needs is importable.
+          python3 -c "import cryptography; print('cryptography OK')"
           # Verify the Xlib module the mouse-wheel spec needs is importable
           # (this is what failed with the missing python-xlib).
           python3 -c "import Xlib; print('Xlib OK')"
@@ -258,10 +267,15 @@ jobs:
 
       # pysmi is a runtime dep of snmpsim's responder that its metadata does not
       # declare; without it the agent cannot start (see the Linux job).
-      # python-xlib is deliberately absent: it belongs to system-log.spec.ts,
-      # which is Linux-only and not part of the smoke subset.
+      # cryptography is required: snmpsim >=1.5's default USM user uses privacy
+      # and the responder exits at startup without it (neither the Windows nor
+      # the macOS image ships it — the smoke lanes went red when snmpsim 1.5
+      # landed). python-xlib is deliberately absent: it belongs to
+      # system-log.spec.ts, which is Linux-only and not part of the smoke subset.
       - name: Install e2e Python deps
-        run: python -m pip install snmpsim pysmi
+        run: |
+          python -m pip install snmpsim pysmi cryptography
+          python -c "import cryptography; print('cryptography OK')"
 
       # sccache caches per-crate compilations; Swatinem/rust-cache picks it up
       # from RUSTC_WRAPPER and caches its dir alongside target/. The macOS image
