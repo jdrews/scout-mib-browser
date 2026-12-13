@@ -131,8 +131,6 @@ const KNOWN_ROOTS: &[(&str, &str)] = &[
 /// `.unknown.<parent>.<suffix>` placeholder, which is what marks a node as
 /// Unresolved downstream.
 struct FileSymbols {
-    /// name → (parent, suffix); the first assignment wins.
-    assignments: std::collections::HashMap<String, (String, String)>,
     /// Fully resolved names → numeric OID (no leading dot).
     resolved: std::collections::HashMap<String, String>,
 }
@@ -160,10 +158,7 @@ impl FileSymbols {
                 Self::resolve_chain(name, &assignments).map(|oid| (name.clone(), oid))
             })
             .collect();
-        Self {
-            assignments,
-            resolved,
-        }
+        Self { resolved }
     }
 
     /// Numeric OID of a known root name, if `parent` is one.

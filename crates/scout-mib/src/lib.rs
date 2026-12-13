@@ -1993,6 +1993,105 @@ END
     }
 
     #[test]
+    fn fallback_vendor_chain_yields_clean_queryable_tree() {
+        // Ticket 17 acceptance, end to end: a vendor MIB the parser rejects
+        // (regex fallback) whose nesting is vendorMib -> vendorObjects ->
+        // devTable must load with real, queryable OIDs — no placeholder
+        // rows in the tree, queryable table columns.
+        let tmp = std::env::temp_dir().join(format!("scout_fallback_tree_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("VENDOR-F-MIB"),
+            r#"123
+VENDOR-F-MIB DEFINITIONS ::= BEGIN
+IMPORTS
+    OBJECT-TYPE, enterprises FROM SNMPv2-SMI;
+
+vendorMib MODULE-IDENTITY
+    ::= { enterprises 99991 }
+
+vendorObjects OBJECT IDENTIFIER ::= { vendorMib 1 }
+
+devTable OBJECT-TYPE
+    SYNTAX SEQUENCE OF DevEntry
+    MAX-ACCESS not-accessible
+    STATUS current
+    DESCRIPTION "A device table."
+    ::= { vendorObjects 2 }
+
+DevEntry ::= SEQUENCE {
+    devIndex INTEGER,
+    devName DisplayString
+}
+
+devEntry OBJECT-TYPE
+    SYNTAX DevEntry
+    MAX-ACCESS not-accessible
+    STATUS current
+    DESCRIPTION "A device row."
+    INDEX { devIndex }
+    ::= { devTable 1 }
+
+devIndex OBJECT-TYPE
+    SYNTAX INTEGER
+    MAX-ACCESS not-accessible
+    STATUS current
+    DESCRIPTION "Row index."
+    ::= { devEntry 1 }
+
+devName OBJECT-TYPE
+    SYNTAX DisplayString (SIZE (0..32))
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Device name."
+    ::= { devEntry 2 }
+
+END
+"#,
+        )
+        .unwrap();
+
+        let mut resolver = Resolver::default();
+        resolver.load(&[tmp.display().to_string()], &[]);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // The full chain resolves through the file-local parent links.
+        let table = resolver
+            .resolve("1.3.6.1.4.1.99991.1.2")
+            .expect("devTable under its full chain");
+        assert_eq!(table.name, "devTable");
+        let column = resolver
+            .resolve("1.3.6.1.4.1.99991.1.2.1.2")
+            .expect("devName column is queryable");
+        assert_eq!(column.name, "devName");
+
+        // The tree carries the MIB as a real subtree, and no placeholder
+        // rows leak anywhere — the vendor chain fully resolved.
+        let tree = resolver.build_tree();
+        for row in &tree {
+            assert!(
+                !row.oid.starts_with(".unknown.") && !row.oid.starts_with(".fallback."),
+                "placeholder row at the tree top level: {}",
+                row.oid
+            );
+        }
+        assert!(
+            !tree.iter().any(|n| n.oid.starts_with("__unresolved__:")),
+            "a fully resolved fallback MIB must not get an Unresolved group"
+        );
+        let other_children: Vec<&TreeNode> = tree
+            .iter()
+            .filter(|n| n.oid == "__other__")
+            .flat_map(|n| n.children.iter())
+            .collect();
+        assert!(
+            other_children.iter().all(|c| !c.oid.starts_with('.')),
+            "placeholder rows leaked into the other folder"
+        );
+    }
+
+    #[test]
     fn is_text_file_rejects_binary() {
         let tmp = std::env::temp_dir().join("scout_mib_test_bin");
         std::fs::write(&tmp, [0x00, 0x01, 0x02, 0xFF]).unwrap();
