@@ -235,6 +235,8 @@ impl FileSymbols {
 pub struct FallbackExtractor {
     /// Name of the last successfully parsed MIB module.
     last_mib_name: String,
+    /// Encoding name when the last file needed an encoding fallback.
+    last_encoding_fallback: Option<String>,
 }
 
 impl FallbackExtractor {
@@ -247,13 +249,19 @@ impl FallbackExtractor {
         &self.last_mib_name
     }
 
+    /// Encoding name when the last file was not valid UTF-8 and decoded
+    /// with an encoding fallback (e.g. `"windows-1252"`).
+    pub fn last_encoding_fallback(&self) -> Option<String> {
+        self.last_encoding_fallback.clone()
+    }
+
     /// Extracts MIB nodes and table metadata from a file using regex-based parsing.
     pub fn extract_from_file(
         &mut self,
         path: &Path,
     ) -> Result<(Vec<MibNode>, Vec<TableInfo>), String> {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| format!("Cannot read {}: {}", path.display(), e))?;
+        let (raw, encoding) = super::read_mib_text(path)?;
+        self.last_encoding_fallback = encoding;
         // Strip comment lines so regexes don't match keywords inside `--` comments.
         let content = Self::strip_comments(&raw);
 
@@ -885,6 +893,44 @@ END
         assert_eq!(oid_of("vendorMib"), Some("1.3.6.1.4.1.123456"));
         assert_eq!(oid_of("vendorObjects"), Some("1.3.6.1.4.1.123456.1"));
         assert_eq!(oid_of("devTable"), Some("1.3.6.1.4.1.123456.1.2"));
+    }
+
+    #[test]
+    fn latin1_file_extracts_with_encoding_fallback() {
+        // The fallback reader must survive Latin-1 bytes too (the loader
+        // fails first, so the fallback is the last chance for these files).
+        let text = r#"LATIN1-FB-MIB DEFINITIONS ::= BEGIN
+IMPORTS OBJECT-TYPE, Integer32, enterprises FROM SNMPv2-SMI;
+
+fbThing OBJECT-TYPE
+    SYNTAX Integer32
+    ACCESS read-only
+    STATUS mandatory
+    DESCRIPTION "Accented: café"
+    ::= { enterprises 99994 }
+
+END
+"#;
+        let bytes: Vec<u8> = text.chars().map(|c| c as u8).collect();
+        assert!(std::str::from_utf8(&bytes).is_err());
+
+        let dir = std::env::temp_dir().join("scout_fallback_latin1_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("LATIN1-FB-MIB.txt");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut extractor = FallbackExtractor::new();
+        let (nodes, _tables) = extractor
+            .extract_from_file(&path)
+            .expect("Latin-1 file must extract via encoding fallback");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(nodes.iter().any(|n| n.name == "fbThing"));
+        assert_eq!(
+            extractor.last_encoding_fallback().as_deref(),
+            Some("windows-1252")
+        );
     }
 
     #[test]

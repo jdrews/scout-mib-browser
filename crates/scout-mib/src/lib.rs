@@ -6,6 +6,25 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use tracing::{error, info, warn};
 
+/// Reads a MIB file as text: strict UTF-8 first, then a windows-1252
+/// decode (Latin-1 family vendor exports pass the text sniff and fail
+/// UTF-8 in both parsers). Returns the text plus the fallback encoding
+/// name when one was needed.
+pub(crate) fn read_mib_text(path: &Path) -> Result<(String, Option<String>), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {}: {}", path.display(), e))?;
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => Ok((text.to_string(), None)),
+        Err(_) => {
+            let (decoded, _, _) = encoding_rs::WINDOWS_1252.decode(&bytes);
+            warn!(
+                "MIB file {} is not valid UTF-8 — decoded as windows-1252 (encoding fallback)",
+                path.display()
+            );
+            Ok((decoded.into_owned(), Some("windows-1252".to_string())))
+        }
+    }
+}
+
 /// The OID form of a fallback placeholder (`.unknown.<parent>.<n>`,
 /// `.fallback.<name>`): an unresolvable node that must never render as a
 /// queryable tree row (see the Unresolved group in `build_tree`).
@@ -14,7 +33,7 @@ fn is_placeholder_oid(oid: &str) -> bool {
 }
 
 pub use fallback::FallbackExtractor;
-pub use loader::MibRsLoader;
+pub use loader::{FamilyLoad, MibRsLoader, UnresolvedImport};
 
 static MODULE_NAME_RE: OnceLock<regex::Regex> = OnceLock::new();
 fn module_name_re() -> &'static regex::Regex {
@@ -298,6 +317,8 @@ pub struct LoadResult {
     pub primary_success: bool,
     /// MIB module name the file was loaded as (may be empty when undetermined).
     pub module_name: String,
+    /// Encoding used when the file was not valid UTF-8 (e.g. `"windows-1252"`).
+    pub encoding_fallback: Option<String>,
 }
 
 /// Single node in the hierarchical MIB tree for UI rendering.
@@ -343,6 +364,10 @@ pub struct LoadedMibInfo {
     pub node_count: usize,
     /// Whether the file was loaded via regex fallback.
     pub is_fallback: bool,
+    /// Encoding name when the file was decoded with an encoding fallback
+    /// (e.g. `"windows-1252"` for Latin-1 vendor exports).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding_fallback: Option<String>,
 }
 
 /// File change-detection stamp: modification time plus size. A file whose
@@ -448,6 +473,8 @@ struct FileEntry {
     module_name: String,
     /// Whether the file was loaded via regex fallback.
     is_fallback: bool,
+    /// Encoding name when the file needed an encoding fallback.
+    encoding_fallback: Option<String>,
     /// Nodes extracted from the file.
     nodes: Vec<MibNode>,
     /// Table metadata extracted from the file.
@@ -489,6 +516,9 @@ pub struct Resolver {
     name_index: HashMap<String, String>,
     /// Names of MIB modules that were loaded via regex fallback.
     fallback_mibs: HashSet<String>,
+    /// MIB module name -> encoding name for modules read with an encoding
+    /// fallback (Latin-1 vendor exports).
+    encoding_fallbacks: HashMap<String, String>,
     /// File path -> MIB module name mapping for tracking loaded files.
     loaded_files: BTreeMap<String, String>,
     /// Table OID -> table metadata (mib-rs results take precedence).
@@ -509,6 +539,7 @@ impl Clone for Resolver {
             oid_index: self.oid_index.clone(),
             name_index: self.name_index.clone(),
             fallback_mibs: self.fallback_mibs.clone(),
+            encoding_fallbacks: self.encoding_fallbacks.clone(),
             loaded_files: self.loaded_files.clone(),
             table_index: self.table_index.clone(),
             table_mibs: self.table_mibs.clone(),
@@ -724,6 +755,7 @@ impl Resolver {
                 stamp,
                 module_name: String::new(),
                 is_fallback: false,
+                encoding_fallback: None,
                 nodes: Vec::new(),
                 tables: Vec::new(),
             };
@@ -734,6 +766,7 @@ impl Resolver {
                 stamp,
                 module_name: result.module_name,
                 is_fallback: false,
+                encoding_fallback: result.encoding_fallback,
                 nodes: result.nodes,
                 tables: result.tables,
             },
@@ -760,6 +793,7 @@ impl Resolver {
                 stamp,
                 module_name: extractor.last_mib_name().to_string(),
                 is_fallback: true,
+                encoding_fallback: extractor.last_encoding_fallback(),
                 nodes,
                 tables,
             },
@@ -767,6 +801,7 @@ impl Resolver {
                 stamp,
                 module_name: String::new(),
                 is_fallback: false,
+                encoding_fallback: None,
                 nodes: Vec::new(),
                 tables: Vec::new(),
             },
@@ -776,6 +811,7 @@ impl Resolver {
                     stamp,
                     module_name: String::new(),
                     is_fallback: false,
+                    encoding_fallback: None,
                     nodes: Vec::new(),
                     tables: Vec::new(),
                 }
@@ -866,12 +902,24 @@ impl Resolver {
             fallback_mibs.insert(entry.module_name.clone());
         }
 
+        let encoding_fallbacks: HashMap<String, String> = self
+            .file_cache
+            .values()
+            .filter(|e| !e.module_name.is_empty())
+            .filter_map(|e| {
+                e.encoding_fallback
+                    .clone()
+                    .map(|enc| (e.module_name.clone(), enc))
+            })
+            .collect();
+
         self.oid_index = merged_oid;
         self.name_index = merged_name;
         self.loaded_files = file_mib_map;
         self.table_index = table_index;
         self.table_mibs = table_mibs;
         self.fallback_mibs = fallback_mibs;
+        self.encoding_fallbacks = encoding_fallbacks;
         self.invalidate_derived();
     }
 
@@ -1007,6 +1055,7 @@ impl Resolver {
                 file_path: file_path.clone(),
                 node_count: *mib_node_counts.get(mib_name).unwrap_or(&0),
                 is_fallback: self.fallback_mibs.contains(mib_name),
+                encoding_fallback: self.encoding_fallbacks.get(mib_name).cloned(),
             });
         }
 
@@ -1019,6 +1068,7 @@ impl Resolver {
                     file_path: format!("<{}>", mib_name),
                     node_count: *count,
                     is_fallback: self.fallback_mibs.contains(mib_name),
+                    encoding_fallback: self.encoding_fallbacks.get(mib_name).cloned(),
                 });
             }
         }

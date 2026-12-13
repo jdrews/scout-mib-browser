@@ -7,6 +7,30 @@ use super::{
     TableInfo,
 };
 
+/// A reference that stayed unresolved after the family load (a missing
+/// sibling module, a symbol the family does not define).
+#[derive(Debug, Clone)]
+pub struct UnresolvedImport {
+    /// Reference category: `"import"`, `"type"`, `"oid"`, `"index"`, …
+    pub kind: String,
+    /// The module where the reference was used.
+    pub module: String,
+    /// The symbol that could not be resolved.
+    pub symbol: String,
+    /// Human-readable explanation.
+    pub reason: String,
+}
+
+/// Outcome of a module-family load: per-module results plus every
+/// reference that stayed unresolved across the whole family.
+#[derive(Debug, Default)]
+pub struct FamilyLoad {
+    /// Module name → extracted nodes and tables.
+    pub results: std::collections::HashMap<String, (Vec<MibNode>, Vec<TableInfo>)>,
+    /// References unresolved across the family (degrade loudly, never silent).
+    pub unresolved: Vec<UnresolvedImport>,
+}
+
 /// Primary MIB loader using the mib-rs crate.
 ///
 /// Handles SMIv1/SMIv2 parsing with full IMPORT/EXPORT resolution and macro
@@ -33,8 +57,7 @@ impl MibRsLoader {
     /// `true` if mib-rs parsed the file without fatal errors, `false` if it
     /// produced partial results or only diagnostics.
     pub fn load_file(&mut self, path: &Path) -> Result<LoadResult, String> {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| format!("Cannot read {}: {}", path.display(), e))?;
+        let (content, encoding_fallback) = super::read_mib_text(path)?;
 
         // Try to detect the module name from file content, fallback to filename.
         let module_name = self.detect_module_name_or_filename(&content, path);
@@ -48,6 +71,7 @@ impl MibRsLoader {
                 tables: Vec::new(),
                 primary_success: false,
                 module_name: String::new(),
+                encoding_fallback,
             });
         }
 
@@ -69,9 +93,6 @@ impl MibRsLoader {
 
         match result {
             Ok(mib) => {
-                let mut nodes = Vec::new();
-                let mut tables = Vec::new();
-
                 if mib.has_errors() {
                     let error_count = mib
                         .diagnostics()
@@ -86,103 +107,7 @@ impl MibRsLoader {
                     warn!("mib-rs loaded {} with {} errors", module_name, error_count);
                 }
 
-                // Extract all objects from the module.
-                if let Some(module) = mib.module(&module_name) {
-                    for obj in module.objects() {
-                        let node_obj = obj.node();
-                        let oid_str = node_obj.oid().to_string();
-                        let name = obj.name().to_string();
-
-                        // Detect SMI table structure from mib-rs metadata.
-                        let is_table = obj.is_table();
-                        let is_row = obj.is_row();
-
-                        // Determine syntax type from the object's type and structural role.
-                        let syntax_type = if is_table {
-                            SyntaxType::Table
-                        } else if is_row {
-                            SyntaxType::TableRow
-                        } else if let Some(ty) = obj.ty() {
-                            Self::base_type_to_syntax(&ty.effective_base())
-                        } else {
-                            SyntaxType::Unknown("none".to_string())
-                        };
-
-                        nodes.push(MibNode {
-                            oid: oid_str,
-                            name,
-                            syntax_type,
-                            mib_name: module.name().to_string(),
-                            is_table,
-                            description: Self::non_empty(obj.description()),
-                            access: Some(obj.access().to_string()),
-                            status: Some(obj.status().to_string()),
-                            units: Self::non_empty(obj.units()),
-                            default_value: obj
-                                .default_value()
-                                .filter(|d| !d.is_unset())
-                                .map(|d| d.raw().to_string()),
-                            reference: Self::non_empty(obj.reference()),
-                            display_hint: Self::non_empty(obj.effective_display_hint()),
-                            constraints: Self::format_constraints(
-                                obj.effective_ranges(),
-                                obj.effective_sizes(),
-                            ),
-                            enums: obj
-                                .effective_enums()
-                                .iter()
-                                .map(|n| NamedValueInfo {
-                                    label: n.label.clone(),
-                                    value: n.value,
-                                })
-                                .collect(),
-                            bits: obj
-                                .effective_bits()
-                                .iter()
-                                .map(|n| NamedValueInfo {
-                                    label: n.label.clone(),
-                                    value: n.value,
-                                })
-                                .collect(),
-                        });
-                    }
-
-                    // Also extract OBJECT IDENTIFIER nodes (OID subtrees).
-                    for node in module.nodes() {
-                        let oid_str = node.oid().to_string();
-                        let name = node.name().to_string();
-
-                        // Skip if already indexed as an object.
-                        if !nodes.iter().any(|n| n.oid == oid_str) {
-                            nodes.push(MibNode {
-                                oid: oid_str,
-                                name,
-                                syntax_type: SyntaxType::ObjectIdentifier,
-                                mib_name: module.name().to_string(),
-                                description: Self::non_empty(node.description()),
-                                reference: Self::non_empty(node.reference()),
-                                status: node.status().map(|s| s.to_string()),
-                                ..Default::default()
-                            });
-                        }
-                    }
-
-                    // Extract table metadata (INDEX/AUGMENTS) for every table.
-                    // Per-table tolerance: a failure degrades that table to the
-                    // column heuristic and never blocks the rest of the module.
-                    for obj in module.objects() {
-                        if !obj.is_table() {
-                            continue;
-                        }
-                        match Self::build_table_info(&module, obj) {
-                            Some(info) => tables.push(info),
-                            None => warn!(
-                                "Failed to build table metadata for {} — falling back to column heuristic",
-                                obj.name()
-                            ),
-                        }
-                    }
-                }
+                let (nodes, tables) = Self::extract_module(&mib, &module_name);
 
                 self.loaded_files.insert(path.to_path_buf());
                 info!(
@@ -197,6 +122,7 @@ impl MibRsLoader {
                     tables,
                     primary_success: true,
                     module_name: module_name.clone(),
+                    encoding_fallback,
                 })
             }
             Err(e) => {
@@ -211,9 +137,177 @@ impl MibRsLoader {
                     tables: Vec::new(),
                     primary_success: false,
                     module_name: module_name.clone(),
+                    encoding_fallback,
                 })
             }
         }
+    }
+
+    /// Loads a module family — every MIB module in the load scope as one
+    /// source set — so cross-module `IMPORTS` between vendor MIBs resolve.
+    ///
+    /// Load ordering and IMPORTS-graph cycles are mib-rs's resolver's job;
+    /// this pass contributes the sibling modules its per-file loads lack.
+    /// References that stay unresolved (a missing sibling) are reported in
+    /// [`FamilyLoad::unresolved`] and warn-logged — degraded, never silent.
+    pub fn load_family(&mut self, sources: &[(String, Vec<u8>)]) -> Result<FamilyLoad, String> {
+        if sources.is_empty() {
+            return Ok(FamilyLoad::default());
+        }
+
+        let names: Vec<String> = sources.iter().map(|(name, _)| name.clone()).collect();
+        let source =
+            mib_rs::source::memory_modules(sources.iter().map(|(n, b)| (n.clone(), b.clone())));
+
+        let result = mib_rs::Loader::new()
+            .source(source)
+            .modules(names.clone())
+            .resolver_strictness(mib_rs::ResolverStrictness::Permissive)
+            .diagnostic_config(mib_rs::DiagnosticConfig::silent())
+            .load();
+
+        match result {
+            Ok(mib) => {
+                let mut results = std::collections::HashMap::new();
+                for name in &names {
+                    if mib.module(name).is_some() {
+                        results.insert(name.clone(), Self::extract_module(&mib, name));
+                    }
+                }
+                let unresolved: Vec<UnresolvedImport> = mib
+                    .unresolved()
+                    .iter()
+                    .map(|u| UnresolvedImport {
+                        kind: u.kind.to_string(),
+                        module: u.module.clone(),
+                        symbol: u.symbol.clone(),
+                        reason: u.reason.clone(),
+                    })
+                    .collect();
+                for u in &unresolved {
+                    warn!(
+                        "MIB module {}: unresolved {} '{}' — {}",
+                        u.module, u.kind, u.symbol, u.reason
+                    );
+                }
+                Ok(FamilyLoad {
+                    results,
+                    unresolved,
+                })
+            }
+            Err(e) => Err(format!("mib-rs family load failed: {e}")),
+        }
+    }
+
+    /// Extracts objects, OID nodes, and table metadata from one parsed
+    /// module (shared by the per-file and family passes).
+    fn extract_module(
+        mib: &mib_rs::Mib,
+        module_name: &str,
+    ) -> (Vec<MibNode>, Vec<TableInfo>) {
+        let mut nodes = Vec::new();
+        let mut tables = Vec::new();
+
+        let Some(module) = mib.module(module_name) else {
+            return (nodes, tables);
+        };
+
+        for obj in module.objects() {
+            let node_obj = obj.node();
+            let oid_str = node_obj.oid().to_string();
+            let name = obj.name().to_string();
+
+            // Detect SMI table structure from mib-rs metadata.
+            let is_table = obj.is_table();
+            let is_row = obj.is_row();
+
+            // Determine syntax type from the object's type and structural role.
+            let syntax_type = if is_table {
+                SyntaxType::Table
+            } else if is_row {
+                SyntaxType::TableRow
+            } else if let Some(ty) = obj.ty() {
+                Self::base_type_to_syntax(&ty.effective_base())
+            } else {
+                SyntaxType::Unknown("none".to_string())
+            };
+
+            nodes.push(MibNode {
+                oid: oid_str,
+                name,
+                syntax_type,
+                mib_name: module.name().to_string(),
+                is_table,
+                description: Self::non_empty(obj.description()),
+                access: Some(obj.access().to_string()),
+                status: Some(obj.status().to_string()),
+                units: Self::non_empty(obj.units()),
+                default_value: obj
+                    .default_value()
+                    .filter(|d| !d.is_unset())
+                    .map(|d| d.raw().to_string()),
+                reference: Self::non_empty(obj.reference()),
+                display_hint: Self::non_empty(obj.effective_display_hint()),
+                constraints: Self::format_constraints(
+                    obj.effective_ranges(),
+                    obj.effective_sizes(),
+                ),
+                enums: obj
+                    .effective_enums()
+                    .iter()
+                    .map(|n| NamedValueInfo {
+                        label: n.label.clone(),
+                        value: n.value,
+                    })
+                    .collect(),
+                bits: obj
+                    .effective_bits()
+                    .iter()
+                    .map(|n| NamedValueInfo {
+                        label: n.label.clone(),
+                        value: n.value,
+                    })
+                    .collect(),
+            });
+        }
+
+        // Also extract OBJECT IDENTIFIER nodes (OID subtrees).
+        for node in module.nodes() {
+            let oid_str = node.oid().to_string();
+            let name = node.name().to_string();
+
+            // Skip if already indexed as an object.
+            if !nodes.iter().any(|n| n.oid == oid_str) {
+                nodes.push(MibNode {
+                    oid: oid_str,
+                    name,
+                    syntax_type: SyntaxType::ObjectIdentifier,
+                    mib_name: module.name().to_string(),
+                    description: Self::non_empty(node.description()),
+                    reference: Self::non_empty(node.reference()),
+                    status: node.status().map(|s| s.to_string()),
+                    ..Default::default()
+                });
+            }
+        }
+
+        // Extract table metadata (INDEX/AUGMENTS) for every table.
+        // Per-table tolerance: a failure degrades that table to the
+        // column heuristic and never blocks the rest of the module.
+        for obj in module.objects() {
+            if !obj.is_table() {
+                continue;
+            }
+            match Self::build_table_info(&module, obj) {
+                Some(info) => tables.push(info),
+                None => warn!(
+                    "Failed to build table metadata for {} — falling back to column heuristic",
+                    obj.name()
+                ),
+            }
+        }
+
+        (nodes, tables)
     }
 
     /// Builds [`TableInfo`] for a table object from its row entries and INDEX clause.
@@ -379,6 +473,207 @@ impl MibRsLoader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn family_load_resolves_cross_module_imports() {
+        // The vendor-family gap: a consumer MIB whose parent lives in a
+        // sibling module (IMPORTS vendorAObjects FROM VENDOR-A-MIB). The
+        // per-file pass cannot resolve it; the family pass must.
+        let provider = r#"VENDOR-A-MIB DEFINITIONS ::= BEGIN
+IMPORTS
+    MODULE-IDENTITY, OBJECT-TYPE, enterprises
+        FROM SNMPv2-SMI;
+
+vendorA MODULE-IDENTITY
+    LAST-UPDATED "202601010000Z"
+    ORGANIZATION "Vendor"
+    CONTACT-INFO "v@v.com"
+    DESCRIPTION "Vendor A root."
+    ::= { enterprises 99993 }
+
+vendorAObjects OBJECT IDENTIFIER ::= { vendorA 1 }
+END
+"#;
+        let consumer = r#"VENDOR-B-MIB DEFINITIONS ::= BEGIN
+IMPORTS
+    MODULE-IDENTITY, OBJECT-TYPE, Integer32
+        FROM SNMPv2-SMI
+    vendorAObjects
+        FROM VENDOR-A-MIB;
+
+vendorB MODULE-IDENTITY
+    LAST-UPDATED "202601010000Z"
+    ORGANIZATION "Vendor"
+    CONTACT-INFO "v@v.com"
+    DESCRIPTION "Vendor B root."
+    ::= { vendorAObjects 1 }
+
+vendorBThing OBJECT-TYPE
+    SYNTAX Integer32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Object under a cross-module parent."
+    ::= { vendorB 1 }
+END
+"#;
+        // Baseline: the per-file pass degrades (the sibling is not in its
+        // one-module source).
+        let dir = std::env::temp_dir().join("scout_loader_family");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let consumer_path = dir.join("VENDOR-B-MIB");
+        std::fs::write(&consumer_path, consumer).unwrap();
+        let solo = MibRsLoader::new().load_file(&consumer_path).unwrap();
+        // The gap: mib-rs drops objects whose parent chain crosses into a
+        // module the single-module source does not contain.
+        assert!(
+            solo.nodes.iter().all(|n| n.name != "vendorBThing"),
+            "per-file pass must not resolve the cross-module parent: {:?}",
+            solo.nodes.iter().map(|n| (&n.name, &n.oid)).collect::<Vec<_>>()
+        );
+
+        // Family pass: both modules in one source set, the parent resolves.
+        let mut loader = MibRsLoader::new();
+        let family = loader
+            .load_family(&[
+                ("VENDOR-A-MIB".to_string(), provider.as_bytes().to_vec()),
+                ("VENDOR-B-MIB".to_string(), consumer.as_bytes().to_vec()),
+            ])
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (b_nodes, _b_tables) = family
+            .results
+            .get("VENDOR-B-MIB")
+            .expect("VENDOR-B-MIB loaded by the family pass");
+        let thing = b_nodes
+            .iter()
+            .find(|n| n.name == "vendorBThing")
+            .expect("vendorBThing");
+        assert_eq!(
+            thing.oid, "1.3.6.1.4.1.99993.1.1.1",
+            "the cross-module parent chain must resolve"
+        );
+        assert!(
+            family
+                .unresolved
+                .iter()
+                .all(|u| u.module != "VENDOR-B-MIB" || u.kind != "import"),
+            "no unresolved imports should remain: {:?}",
+            family.unresolved
+        );
+    }
+
+    #[test]
+    fn family_load_reports_unresolved_imports() {
+        // The missing-sibling case: degrade loudly — the unresolved import
+        // is reported, named, never silent.
+        let consumer = r#"VENDOR-C-MIB DEFINITIONS ::= BEGIN
+IMPORTS
+    MODULE-IDENTITY, OBJECT-TYPE, Integer32
+        FROM SNMPv2-SMI
+    missingRoot
+        FROM MISSING-MIB;
+
+vendorC MODULE-IDENTITY
+    LAST-UPDATED "202601010000Z"
+    ORGANIZATION "Vendor"
+    CONTACT-INFO "v@v.com"
+    DESCRIPTION "Vendor C root."
+    ::= { enterprises 99992 }
+
+vendorCThing OBJECT-TYPE
+    SYNTAX Integer32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Object with a clean parent."
+    ::= { vendorC 1 }
+END
+"#;
+        let mut loader = MibRsLoader::new();
+        let family = loader
+            .load_family(&[("VENDOR-C-MIB".to_string(), consumer.as_bytes().to_vec())])
+            .unwrap();
+        let missing = family
+            .unresolved
+            .iter()
+            .find(|u| u.kind == "import" && u.symbol == "missingRoot")
+            .expect("the unresolved import must be reported");
+        assert_eq!(missing.module, "VENDOR-C-MIB");
+        // The module still loads its resolvable objects (degraded, not dropped).
+        let (c_nodes, _) = family.results.get("VENDOR-C-MIB").expect("C loaded");
+        assert!(c_nodes.iter().any(|n| n.name == "vendorCThing"));
+    }
+
+    #[test]
+    fn latin1_vendor_mib_loads_with_encoding_fallback() {
+        // Latin-1 vendor export: 0xE9 bytes (é), not valid UTF-8. Today it
+        // fails read_to_string in both parsers and is silently skipped;
+        // it must load with a recorded encoding fallback.
+        let text = r#"LATIN1-MIB DEFINITIONS ::= BEGIN
+IMPORTS
+    MODULE-IDENTITY, OBJECT-TYPE, Integer32, enterprises
+        FROM SNMPv2-SMI;
+
+latin1Mib MODULE-IDENTITY
+    LAST-UPDATED "202601010000Z"
+    ORGANIZATION "Test"
+    CONTACT-INFO "test@test.com"
+    DESCRIPTION "Latin-1 test module."
+    ::= { enterprises 99995 }
+
+latin1Thing OBJECT-TYPE
+    SYNTAX Integer32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Accented description: café - common in vendor exports."
+    ::= { latin1Mib 1 }
+END
+"#;
+        // Encode as windows-1252: every char fits one byte, é -> 0xE9.
+        let bytes: Vec<u8> = text
+            .chars()
+            .map(|c| {
+                assert!((c as u32) < 256, "fixture must be Latin-1");
+                c as u8
+            })
+            .collect();
+        assert!(std::str::from_utf8(&bytes).is_err(), "fixture must not be UTF-8");
+
+        let dir = std::env::temp_dir().join("scout_loader_latin1");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("LATIN1-MIB");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut loader = MibRsLoader::new();
+        let result = loader.load_file(&path).unwrap();
+        assert!(
+            result.primary_success,
+            "windows-1252 file must load via mib-rs"
+        );
+        assert_eq!(
+            result.encoding_fallback.as_deref(),
+            Some("windows-1252"),
+            "the fallback encoding must be recorded"
+        );
+        assert!(
+            result
+                .nodes
+                .iter()
+                .any(|n| n.description.as_deref().is_some_and(|d| d.contains("café"))),
+            "the accented description must survive decoding"
+        );
+
+        // A UTF-8 file records no fallback.
+        let utf8_path = dir.join("LATIN1-MIB-UTF8");
+        std::fs::write(&utf8_path, text).unwrap();
+        let utf8 = loader.load_file(&utf8_path).unwrap();
+        assert!(utf8.primary_success);
+        assert_eq!(utf8.encoding_fallback, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn detect_module_name_from_content() {
