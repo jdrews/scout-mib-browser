@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { render, screen, waitFor, cleanup } from "@testing-library/svelte";
+import { render, screen, waitFor, cleanup, fireEvent } from "@testing-library/svelte";
 import AppShell from "./AppShell.svelte";
 import { S } from "$lib/stores.svelte";
 import { invoke } from "@tauri-apps/api/core";
@@ -161,5 +161,96 @@ describe("AppShell startup MIB load (launch-beta/20)", () => {
     render(AppShell);
     await waitFor(() => expect(S.statusText).toBe("Ready"));
     expect(statusAtLoad).toBe("Loading bundled MIBs...");
+  });
+});
+
+// ui-zoom/01: the footer carries the compact zoom cluster (right of the
+// theme toggle), the saved level is restored from config on startup, and the
+// browser-convention shortcuts work app-wide.
+describe("AppShell zoom (ui-zoom/01)", () => {
+  beforeEach(() => {
+    mockedInvoke.mockReset();
+    mockedGetVersion.mockReset();
+    mockedGetVersion.mockResolvedValue("9.9.9");
+    vi.stubGlobal("navigator", { platform: "linux" });
+    mockedInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "mib_tree") return Promise.resolve([]);
+      if (cmd === "mib_oid_name_map") return Promise.resolve([]);
+      if (cmd === "config_read") return Promise.resolve({});
+      return Promise.resolve(undefined);
+    });
+    S.zoom = 1;
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    S.zoom = 1;
+  });
+
+  it("the footer shows 100 % and the + button steps to 110 %", async () => {
+    render(AppShell);
+    const level = await screen.findByTestId("zoom-level");
+    expect(level.textContent).toContain("100 %");
+    await fireEvent.click(screen.getByTestId("zoom-in"));
+    await waitFor(() => expect(level.textContent).toContain("110 %"));
+    expect(mockedInvoke).toHaveBeenCalledWith("config_write", {
+      path: "ui.zoom",
+      value: 1.1,
+    });
+  });
+
+  it("the % label resets to 100 %", async () => {
+    S.zoom = 1.4;
+    render(AppShell);
+    const level = await screen.findByTestId("zoom-level");
+    expect(level.textContent).toContain("140 %");
+    await fireEvent.click(level);
+    await waitFor(() => expect(level.textContent).toContain("100 %"));
+  });
+
+  it("restores the saved zoom from config on startup", async () => {
+    mockedInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "mib_tree") return Promise.resolve([]);
+      if (cmd === "mib_oid_name_map") return Promise.resolve([]);
+      if (cmd === "config_read") return Promise.resolve({ ui: { zoom: 1.3 } });
+      return Promise.resolve(undefined);
+    });
+    render(AppShell);
+    const level = await screen.findByTestId("zoom-level");
+    await waitFor(() => expect(level.textContent).toContain("130 %"));
+    expect(S.zoom).toBe(1.3);
+  });
+
+  it("clamps a hand-edited out-of-range zoom on startup", async () => {
+    mockedInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "mib_tree") return Promise.resolve([]);
+      if (cmd === "mib_oid_name_map") return Promise.resolve([]);
+      if (cmd === "config_read") return Promise.resolve({ ui: { zoom: 7.5 } });
+      return Promise.resolve(undefined);
+    });
+    render(AppShell);
+    await waitFor(() => expect(S.zoom).toBe(2));
+  });
+
+  it("Ctrl+= zooms in, Ctrl+- zooms out, Ctrl+0 resets", async () => {
+    render(AppShell);
+    await screen.findByTestId("zoom-level");
+
+    await fireEvent.keyDown(window, { key: "=", ctrlKey: true });
+    expect(S.zoom).toBe(1.1);
+    await fireEvent.keyDown(window, { key: "-", ctrlKey: true });
+    expect(S.zoom).toBe(1);
+    await fireEvent.keyDown(window, { key: "=", ctrlKey: true });
+    await fireEvent.keyDown(window, { key: "0", ctrlKey: true });
+    expect(S.zoom).toBe(1);
+  });
+
+  it("plain keys and Alt combos do not touch the zoom", async () => {
+    render(AppShell);
+    await screen.findByTestId("zoom-level");
+    await fireEvent.keyDown(window, { key: "=" });
+    await fireEvent.keyDown(window, { key: "0", ctrlKey: true, altKey: true });
+    expect(S.zoom).toBe(1);
   });
 });

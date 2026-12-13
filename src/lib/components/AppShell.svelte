@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Moon, PanelBottom, PanelBottomClose, Sun } from "lucide-svelte";
+  import { Minus, Moon, PanelBottom, PanelBottomClose, Plus, Sun } from "lucide-svelte";
   import MenuBar from "./MenuBar.svelte";
   import TargetBar from "./TargetBar.svelte";
   import MainContent from "./MainContent.svelte";
@@ -14,6 +14,7 @@
   import { S } from "$lib/stores.svelte";
   import { pluralize } from "$lib/format";
   import { refreshMibState } from "$lib/mibManager";
+  import { applyWebviewZoom, clampZoom, zoomIn, zoomLabel, zoomOut, zoomReset } from "$lib/zoom";
   import { configRead, mibLoad, logAppend } from "$lib/tauriCommands";
 
   let connState = $derived(S.connectionState);
@@ -62,6 +63,13 @@
 
       S.saveCredentials = config.ui?.save_credentials ?? false;
 
+      // Restore the saved zoom (ui-zoom/01): the preference lives in
+      // config.toml, so the webview scale follows the user across machines
+      // and restarts. Hand-edited out-of-range values clamp back into
+      // 50 %–200 %.
+      S.zoom = clampZoom(config.ui?.zoom ?? 1);
+      void applyWebviewZoom(S.zoom);
+
       // Startup loads directories + explicit files (the full configured set).
       // Call mib_load unconditionally: with no configured sources the backend
       // swaps in the bundled standards MIBs. That fallback lives inside the
@@ -83,6 +91,34 @@
       S.statusText = `Error: ${err}`;
       console.error("Failed to load MIBs:", err);
     }
+  });
+
+  // Zoom keyboard shortcuts (ui-zoom/01): the browser conventions a
+  // desktop-tool user already has — Ctrl+= / Ctrl+- / Ctrl+0 (Cmd on mac).
+  // Alt combos are left alone (window-manager territory).
+  function onZoomKeydown(e: KeyboardEvent): void {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    switch (e.key) {
+      case "=":
+      case "+":
+        e.preventDefault();
+        void zoomIn();
+        break;
+      case "-":
+      case "_":
+        e.preventDefault();
+        void zoomOut();
+        break;
+      case "0":
+        e.preventDefault();
+        void zoomReset();
+        break;
+    }
+  }
+
+  onMount(() => {
+    window.addEventListener("keydown", onZoomKeydown);
+    return () => window.removeEventListener("keydown", onZoomKeydown);
   });
 
   async function refreshTree() {
@@ -147,6 +183,18 @@
           <Moon class="w-4 h-4" />
         {/if}
       </button>
+
+      <!-- Whole-UI zoom (ui-zoom/01): compact +/− cluster right of the theme
+           toggle; the % label is the current level and resets to 100 %. -->
+      <div class="flex items-center gap-0.5" data-testid="zoom-controls">
+        <button data-testid="zoom-out" aria-label="Zoom out" title="Zoom out (Ctrl+-)" class="btn btn-ghost btn-circle btn-sm" onclick={() => void zoomOut()}>
+          <Minus class="w-4 h-4" />
+        </button>
+        <button data-testid="zoom-level" class="btn btn-ghost btn-sm min-h-0 h-6 px-1" onclick={() => void zoomReset()} title="Reset zoom (Ctrl+0)">{zoomLabel(S.zoom)}</button>
+        <button data-testid="zoom-in" aria-label="Zoom in" title="Zoom in (Ctrl+=)" class="btn btn-ghost btn-circle btn-sm" onclick={() => void zoomIn()}>
+          <Plus class="w-4 h-4" />
+        </button>
+      </div>
 
       <span data-testid="conn-indicator" class="flex items-center gap-1.5">
         <!-- Neutral until an attempt is made; red only after a real failure (UX-12). -->
