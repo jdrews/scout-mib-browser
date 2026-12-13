@@ -11,7 +11,8 @@ use tracing::{error, info, warn};
 /// UTF-8 in both parsers). Returns the text plus the fallback encoding
 /// name when one was needed.
 pub(crate) fn read_mib_text(path: &Path) -> Result<(String, Option<String>), String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {}: {}", path.display(), e))?;
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("Cannot read {}: {}", path.display(), e))?;
     match std::str::from_utf8(&bytes) {
         Ok(text) => Ok((text.to_string(), None)),
         Err(_) => {
@@ -368,6 +369,10 @@ pub struct LoadedMibInfo {
     /// (e.g. `"windows-1252"` for Latin-1 vendor exports).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encoding_fallback: Option<String>,
+    /// Module has references that stayed unresolved (missing sibling
+    /// module) — loaded degraded, gaps named in the System Log.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub degraded: bool,
 }
 
 /// File change-detection stamp: modification time plus size. A file whose
@@ -501,6 +506,9 @@ pub struct LoadPlan {
     /// Every file present on disk with its stamp — cache entries for
     /// vanished files are dropped on apply.
     present: BTreeMap<String, FileStamp>,
+    /// Fresh module family pass results, present only when the file set
+    /// changed (`None` keeps the resolver's cached family results).
+    family: Option<FamilyLoad>,
 }
 
 /// Unified MIB resolver that loads files from directories using mib-rs as the
@@ -519,6 +527,12 @@ pub struct Resolver {
     /// MIB module name -> encoding name for modules read with an encoding
     /// fallback (Latin-1 vendor exports).
     encoding_fallbacks: HashMap<String, String>,
+    /// Names of modules with references that stayed unresolved after the
+    /// module family pass (missing sibling modules).
+    degraded_mibs: HashSet<String>,
+    /// Cached results of the last module family pass (see
+    /// [`Resolver::family_pass`]); recomputed whenever the file set changes.
+    family_cache: Option<FamilyLoad>,
     /// File path -> MIB module name mapping for tracking loaded files.
     loaded_files: BTreeMap<String, String>,
     /// Table OID -> table metadata (mib-rs results take precedence).
@@ -540,6 +554,8 @@ impl Clone for Resolver {
             name_index: self.name_index.clone(),
             fallback_mibs: self.fallback_mibs.clone(),
             encoding_fallbacks: self.encoding_fallbacks.clone(),
+            degraded_mibs: self.degraded_mibs.clone(),
+            family_cache: self.family_cache.clone(),
             loaded_files: self.loaded_files.clone(),
             table_index: self.table_index.clone(),
             table_mibs: self.table_mibs.clone(),
@@ -656,10 +672,59 @@ impl Resolver {
             entries.insert(path_str.clone(), Self::parse_file(path, *stamp));
         }
 
+        let present: BTreeMap<String, FileStamp> =
+            present.into_iter().map(|(p, (_, s))| (p, s)).collect();
+
+        // The module family pass reads and parses every file, so it runs
+        // only when the file set changed — a new/changed file, or one that
+        // vanished (present no longer matching the cache stamps). Steady
+        // reloads reuse the resolver's cached family results (None).
+        let family = if stats.parsed > 0 || present != *stamps {
+            Some(Self::family_pass(&present))
+        } else {
+            None
+        };
+
         LoadPlan {
             stats,
             entries,
-            present: present.into_iter().map(|(p, (_, s))| (p, s)).collect(),
+            present,
+            family,
+        }
+    }
+
+    /// Loads every MIB module in scope as one mib-rs source set, so
+    /// cross-module `IMPORTS` between vendor MIBs resolve (launch-beta/18).
+    ///
+    /// Files are re-read from disk (a decode, not a parse — the family pass
+    /// runs only when the file set changed, and the mib-rs parse it performs
+    /// is the cost of the pass). Files that fail to decode, carry no module
+    /// header, or duplicate a module name are skipped: they keep their
+    /// per-file results.
+    fn family_pass(present: &BTreeMap<String, FileStamp>) -> FamilyLoad {
+        let mut sources: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for path_str in present.keys() {
+            let path = Path::new(path_str);
+            if !is_text_file(path) {
+                continue;
+            }
+            let Ok((text, _)) = read_mib_text(path) else {
+                continue;
+            };
+            let name = detect_module_name_original(&text);
+            if name.is_empty() || !seen.insert(name.clone()) {
+                continue;
+            }
+            sources.push((name, text.into_bytes()));
+        }
+
+        match MibRsLoader::new().load_family(&sources) {
+            Ok(family) => family,
+            Err(e) => {
+                warn!("MIB module family pass failed: {e}");
+                FamilyLoad::default()
+            }
         }
     }
 
@@ -730,9 +795,13 @@ impl Resolver {
             stats,
             entries,
             present,
+            family,
         } = plan;
         for (path, entry) in entries {
             self.file_cache.insert(path, entry);
+        }
+        if let Some(family) = family {
+            self.family_cache = Some(family);
         }
 
         // Drop cache entries for files that no longer exist.
@@ -856,6 +925,19 @@ impl Resolver {
             }
         }
 
+        // The module family pass takes precedence over per-file loads: its
+        // OIDs resolve across module boundaries, where a per-file load
+        // cannot see its sibling modules (launch-beta/18). Family tables are
+        // added last, so they win the table_index merge.
+        if let Some(family) = &self.family_cache {
+            for (module, (nodes, tables)) in &family.results {
+                for node in nodes {
+                    merged_oid.insert(node.oid.clone(), node.clone());
+                }
+                primary_tables.extend(tables.iter().cloned().map(|t| (module.clone(), t)));
+            }
+        }
+
         let mut merged_name: HashMap<String, String> = HashMap::new();
         for node in merged_oid.values() {
             merged_name.insert(node.name.clone(), node.oid.clone());
@@ -920,6 +1002,11 @@ impl Resolver {
         self.table_mibs = table_mibs;
         self.fallback_mibs = fallback_mibs;
         self.encoding_fallbacks = encoding_fallbacks;
+        self.degraded_mibs = self
+            .family_cache
+            .as_ref()
+            .map(|family| family.unresolved.iter().map(|u| u.module.clone()).collect())
+            .unwrap_or_default();
         self.invalidate_derived();
     }
 
@@ -1056,6 +1143,7 @@ impl Resolver {
                 node_count: *mib_node_counts.get(mib_name).unwrap_or(&0),
                 is_fallback: self.fallback_mibs.contains(mib_name),
                 encoding_fallback: self.encoding_fallbacks.get(mib_name).cloned(),
+                degraded: self.degraded_mibs.contains(mib_name),
             });
         }
 
@@ -1069,6 +1157,7 @@ impl Resolver {
                     node_count: *count,
                     is_fallback: self.fallback_mibs.contains(mib_name),
                     encoding_fallback: self.encoding_fallbacks.get(mib_name).cloned(),
+                    degraded: self.degraded_mibs.contains(mib_name),
                 });
             }
         }
@@ -1777,6 +1866,130 @@ END
         let dirs = vec![dir_a.display().to_string()];
         let files = vec![dir_b.join("B-MIB").display().to_string()];
         (dirs, files, tmp)
+    }
+
+    #[test]
+    fn resolver_load_resolves_cross_module_imports() {
+        // Vendor family on disk: VENDOR-B-MIB imports the vendor root from
+        // VENDOR-A-MIB. The module family pass must index B's objects under
+        // their full numeric OIDs (the per-file pass drops them).
+        let tmp = std::env::temp_dir().join(format!("scout_family_load_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("VENDOR-A-MIB"),
+            r#"VENDOR-A-MIB DEFINITIONS ::= BEGIN
+IMPORTS
+    MODULE-IDENTITY, enterprises
+        FROM SNMPv2-SMI;
+
+vendorA MODULE-IDENTITY
+    LAST-UPDATED "202601010000Z"
+    ORGANIZATION "Vendor"
+    CONTACT-INFO "v@v.com"
+    DESCRIPTION "Vendor A root."
+    ::= { enterprises 99993 }
+
+vendorAObjects OBJECT IDENTIFIER ::= { vendorA 1 }
+END
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("VENDOR-B-MIB"),
+            r#"VENDOR-B-MIB DEFINITIONS ::= BEGIN
+IMPORTS
+    MODULE-IDENTITY, OBJECT-TYPE, Integer32
+        FROM SNMPv2-SMI
+    vendorAObjects
+        FROM VENDOR-A-MIB;
+
+vendorB MODULE-IDENTITY
+    LAST-UPDATED "202601010000Z"
+    ORGANIZATION "Vendor"
+    CONTACT-INFO "v@v.com"
+    DESCRIPTION "Vendor B root."
+    ::= { vendorAObjects 1 }
+
+vendorBThing OBJECT-TYPE
+    SYNTAX Integer32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Object under a cross-module parent."
+    ::= { vendorB 1 }
+END
+"#,
+        )
+        .unwrap();
+
+        let mut resolver = Resolver::default();
+        resolver.load(&[tmp.display().to_string()], &[]);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let node = resolver.resolve("1.3.6.1.4.1.99993.1.1.1");
+        assert!(
+            node.is_some(),
+            "the cross-module object must be indexed under its full OID"
+        );
+        assert_eq!(node.unwrap().name, "vendorBThing");
+
+        let b = resolver
+            .loaded_mibs()
+            .into_iter()
+            .find(|m| m.mib_name == "VENDOR-B-MIB")
+            .expect("VENDOR-B-MIB tracked");
+        assert!(!b.degraded, "a family-resolved module is not degraded");
+    }
+
+    #[test]
+    fn resolver_load_marks_missing_sibling_degraded() {
+        // A module importing from a module nobody loaded: it loads degraded,
+        // the gap is named in the System Log, and Manage MIBs can badge it.
+        let tmp =
+            std::env::temp_dir().join(format!("scout_family_degraded_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("VENDOR-C-MIB"),
+            r#"VENDOR-C-MIB DEFINITIONS ::= BEGIN
+IMPORTS
+    MODULE-IDENTITY, OBJECT-TYPE, Integer32
+        FROM SNMPv2-SMI
+    missingRoot
+        FROM MISSING-MIB;
+
+vendorC MODULE-IDENTITY
+    LAST-UPDATED "202601010000Z"
+    ORGANIZATION "Vendor"
+    CONTACT-INFO "v@v.com"
+    DESCRIPTION "Vendor C root."
+    ::= { enterprises 99992 }
+
+vendorCThing OBJECT-TYPE
+    SYNTAX Integer32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Object with a clean parent."
+    ::= { vendorC 1 }
+END
+"#,
+        )
+        .unwrap();
+
+        let mut resolver = Resolver::default();
+        resolver.load(&[tmp.display().to_string()], &[]);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let c = resolver
+            .loaded_mibs()
+            .into_iter()
+            .find(|m| m.mib_name == "VENDOR-C-MIB")
+            .expect("VENDOR-C-MIB tracked");
+        assert!(c.degraded, "missing sibling must mark the module degraded");
+        // Degraded, not dropped: the resolvable object is indexed.
+        assert!(resolver
+            .resolve("1.3.6.1.4.1.99992.1")
+            .is_some_and(|n| n.name == "vendorCThing"));
     }
 
     #[test]

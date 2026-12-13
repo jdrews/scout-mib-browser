@@ -629,7 +629,10 @@ impl FallbackExtractor {
             // (the block pass already emitted them). Judging by the block's
             // own byte range — not a text window before the first mention of
             // the name — keeps repeated names in their real context.
-            if blocks.iter().any(|b| m.start() >= b.start && m.start() < b.end) {
+            if blocks
+                .iter()
+                .any(|b| m.start() >= b.start && m.start() < b.end)
+            {
                 continue;
             }
 
@@ -702,7 +705,6 @@ impl FallbackExtractor {
             }
         }
     }
-
 }
 
 #[cfg(test)]
@@ -992,10 +994,7 @@ END
         assert_eq!(table.row_entry_oids, vec!["1.3.6.1.4.1.123456.1.2.1"]);
         assert_eq!(
             table.column_oids,
-            vec![
-                "1.3.6.1.4.1.123456.1.2.1.1",
-                "1.3.6.1.4.1.123456.1.2.1.2",
-            ],
+            vec!["1.3.6.1.4.1.123456.1.2.1.1", "1.3.6.1.4.1.123456.1.2.1.2",],
             "columns must resolve through the entry chain"
         );
     }

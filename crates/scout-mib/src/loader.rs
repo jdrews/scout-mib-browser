@@ -23,7 +23,7 @@ pub struct UnresolvedImport {
 
 /// Outcome of a module-family load: per-module results plus every
 /// reference that stayed unresolved across the whole family.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct FamilyLoad {
     /// Module name → extracted nodes and tables.
     pub results: std::collections::HashMap<String, (Vec<MibNode>, Vec<TableInfo>)>,
@@ -201,10 +201,7 @@ impl MibRsLoader {
 
     /// Extracts objects, OID nodes, and table metadata from one parsed
     /// module (shared by the per-file and family passes).
-    fn extract_module(
-        mib: &mib_rs::Mib,
-        module_name: &str,
-    ) -> (Vec<MibNode>, Vec<TableInfo>) {
+    fn extract_module(mib: &mib_rs::Mib, module_name: &str) -> (Vec<MibNode>, Vec<TableInfo>) {
         let mut nodes = Vec::new();
         let mut tables = Vec::new();
 
@@ -529,7 +526,10 @@ END
         assert!(
             solo.nodes.iter().all(|n| n.name != "vendorBThing"),
             "per-file pass must not resolve the cross-module parent: {:?}",
-            solo.nodes.iter().map(|n| (&n.name, &n.oid)).collect::<Vec<_>>()
+            solo.nodes
+                .iter()
+                .map(|n| (&n.name, &n.oid))
+                .collect::<Vec<_>>()
         );
 
         // Family pass: both modules in one source set, the parent resolves.
@@ -638,7 +638,10 @@ END
                 c as u8
             })
             .collect();
-        assert!(std::str::from_utf8(&bytes).is_err(), "fixture must not be UTF-8");
+        assert!(
+            std::str::from_utf8(&bytes).is_err(),
+            "fixture must not be UTF-8"
+        );
 
         let dir = std::env::temp_dir().join("scout_loader_latin1");
         let _ = std::fs::remove_dir_all(&dir);
