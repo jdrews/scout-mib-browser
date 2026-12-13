@@ -15,13 +15,15 @@ src-tauri/target/
 .env
 
 # Node.js
-node_modules/
+# Bare pattern (no trailing slash): a worktree may carry node_modules as a
+# symlink, and a directory-only pattern does not match a symlink.
+node_modules
 
 # Sandcastle references
 **/references/*
 
 # Sandcastle / Node.js
-node_modules/
+node_modules
 package-lock.json
 
 # Rust build artifacts
