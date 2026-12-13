@@ -7,6 +7,7 @@ license = "MIT"
 
 [dependencies]
 tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
 # Exact pins, not "1": the cross-platform e2e lane runs entirely on the embedded
 # WebDriver server the `wdio` feature compiles in, and upstream carries open
 # defects in exactly this area (docs/scratch/2026-11-29-cross-platform-

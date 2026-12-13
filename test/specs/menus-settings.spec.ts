@@ -31,22 +31,45 @@ describe("Menus & settings (app-level settings)", function () {
     await (await $("[data-testid='menu-file']")).click();
     await expect(await $("[data-testid='menu-add-mib-dir']")).toBeExisting();
     await expect(await $("[data-testid='menu-manage-mibs']")).toBeExisting();
+    await expect(await $("[data-testid='menu-about']")).toBeExisting();
 
     // Clicking outside the menu (empty nav bar area) closes it.
     await (await $('nav[aria-label="Application menu"]')).click();
     await expect(await $("[data-testid='menu-add-mib-dir']")).not.toBeExisting();
   });
 
+  // The menu trigger toggles, so an open menu leaks into the next case: the
+  // counts are read while open and asserted after the menu is closed, so a
+  // failing assertion cannot leave a menu open (that turns one failure into a
+  // cascade of "element wasn't found" failures below).
   it("File and Settings menus use compact separators", async () => {
     await (await $("[data-testid='menu-file']")).click();
-    expect((await $$("[data-menu='file'] li[role='separator']")).length).toBe(1);
+    // Two groups: the MIB actions (Add / Manage) and app info (About).
+    const fileSeparators = (await $$("[data-menu='file'] li[role='separator']")).length;
     await (await $('nav[aria-label="Application menu"]')).click();
+    expect(fileSeparators).toBe(2);
 
     await (await $("[data-testid='menu-settings']")).click();
-    expect((await $$("[data-menu='settings'] li[role='separator']")).length).toBe(1);
+    const settingsSeparators = (await $$("[data-menu='settings'] li[role='separator']")).length;
     // The old daisyUI .divider elements (with their large default margins) are gone.
-    expect((await $$("ul.menu .divider")).length).toBe(0);
+    const dividers = (await $$("ul.menu .divider")).length;
     await (await $('nav[aria-label="Application menu"]')).click();
+    expect(settingsSeparators).toBe(1);
+    expect(dividers).toBe(0);
+  });
+
+  it("File menu opens the About dialog", async () => {
+    await (await $("[data-testid='menu-file']")).click();
+    await (await $("[data-testid='menu-about']")).click();
+    const modal = await $("[data-testid='about-modal']");
+    await modal.waitForExist({ timeout: 5000 });
+    // The commit id is stamped at build time; the version comes from the
+    // runtime API, which has no value in the plain-browser build.
+    expect(((await (await $("[data-testid='about-commit']")).getText()) ?? "").length).toBeGreaterThan(0);
+
+    // Escape closes it (dialog pattern, UX-10).
+    await browser.keys(["Escape"]);
+    await modal.waitForExist({ reverse: true, timeout: 5000 });
   });
 
   // ── Manage MIBs page (full-page view, Results Pane table pattern) ────────

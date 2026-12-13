@@ -73,6 +73,7 @@ const raw = $state({
     v3_security_level: "noAuthNoPrivacy",
   } as TargetConfig,
   connectionPanelOpen: false,
+  aboutOpen: false,
   saveCredentials: false,
   connectionState: "unknown" as ConnectionState,
   snmpOperation: "get" as SnmpOperation,
