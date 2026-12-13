@@ -225,3 +225,26 @@ Log shows named warnings for degraded modules.
 - Should `search()` skip Unresolved nodes? They're name-searchable today;
   keep, since selection from search hits the same dead end as the tree did —
   the tree fix removes the affordance, search parity is a follow-up.
+
+## Implementation notes (2026-12-13)
+
+Shipped on `feat/vendor-mib-loading`; deltas from the plan above:
+
+- **Repeated-name context**: implemented as precise block-range attribution
+  (`FileSymbols` attributes an OBJECT-TYPE's `::=` assignment by the block's
+  byte range), not the ticket's `text_before` last-occurrence heuristic —
+  same symptom fixed, exact mechanism instead of a text window.
+- **Unresolved grouping**: sentinel tree node `__unresolved__:<MIB>` (one per
+  MIB, like `__other__`), served by `get_children`. `TreeNode.svelte` treats
+  `__`-prefixed and `.unknown.`/`.fallback.` OIDs as non-selectable, dimmed,
+  badged; the node stays name-searchable.
+- **Family pass scheduling**: `scan_and_parse` runs it only when the file set
+  changes (parsed > 0, or present ≠ cache stamps, so deletions re-run it too);
+  results ride the `LoadPlan` and are cached on the resolver. Cost: one extra
+  full parse of the file set per change.
+- **Degraded set**: derived from `FamilyLoad::unresolved`'s module names, not
+  a per-file flag — the family pass is the only resolver of cross-module
+  references, so it owns the verdict.
+- **Encoding**: shared `read_mib_text` helper (strict UTF-8, then
+  windows-1252 lossy) used by both parsers; recorded per file, surfaced as
+  `encodingFallback`.
