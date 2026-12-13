@@ -138,7 +138,29 @@ struct FileSymbols {
 impl FileSymbols {
     fn from_content(content: &str, blocks: &[ObjectTypeBlock]) -> Self {
         let mut assignments = std::collections::HashMap::new();
+        // Ranges of blocks that terminate with their own `::=`. Inside such a
+        // block the word preceding `::=` is a clause value (`STATUS current`),
+        // not a name: capturing it would poison the table (first-wins, so a
+        // junk `current` entry can shadow a real assignment of that name).
+        // Blocks with no `::=` of their own are excluded, so a plain
+        // assignment they run into is still captured by the loose pass.
+        let owned: Vec<(usize, usize)> = blocks
+            .iter()
+            .filter(|b| {
+                content
+                    .get(b.end..)
+                    .is_some_and(|rest| rest.trim_start().starts_with("::="))
+            })
+            .map(|b| (b.start, b.end))
+            .collect();
         for caps in oid_assignment_re().captures_iter(content) {
+            let offset = caps.get(0).map(|m| m.start()).unwrap_or(usize::MAX);
+            if owned
+                .iter()
+                .any(|(start, end)| offset >= *start && offset < *end)
+            {
+                continue;
+            }
             let name = caps[1].to_string();
             let parent = caps[2].to_string();
             let suffix = caps[3].to_string();
@@ -180,7 +202,7 @@ impl FileSymbols {
         let mut current = name.to_string();
         let mut seen = std::collections::HashSet::from([name.to_string()]);
         loop {
-            let (parent, suffix) = assignments.get(&current)?;
+            let (parent, suffix) = Self::find(assignments, &current)?;
             suffixes.push(suffix);
             if let Some(root) = Self::root_oid(parent) {
                 let mut oid = root.to_string();
@@ -195,6 +217,22 @@ impl FileSymbols {
             }
             current = parent.clone();
         }
+    }
+
+    /// Assignment for `name`: exact, then case-insensitive. Vendor MIBs are
+    /// inconsistent about casing, and [`Self::lookup`] is case-insensitive
+    /// too — a chain that broke mid-walk on `devTable ::= { VendorObjects 2 }`
+    /// would yield a placeholder the direct lookup could have resolved.
+    fn find<'a>(
+        assignments: &'a std::collections::HashMap<String, (String, String)>,
+        name: &str,
+    ) -> Option<&'a (String, String)> {
+        assignments.get(name).or_else(|| {
+            assignments
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v)
+        })
     }
 
     /// Resolved OID for `name` (exact, then case-insensitive).
@@ -255,7 +293,7 @@ impl FallbackExtractor {
         &mut self,
         path: &Path,
     ) -> Result<(Vec<MibNode>, Vec<TableInfo>), String> {
-        let (raw, encoding) = super::read_mib_text(path)?;
+        let (raw, encoding) = super::read_mib_text(path, true)?;
         self.last_encoding_fallback = encoding;
         // Strip comment lines so regexes don't match keywords inside `--` comments.
         let content = Self::strip_comments(&raw);
@@ -893,6 +931,96 @@ END
     }
 
     #[test]
+    fn chain_walk_matches_parent_name_case_insensitively() {
+        // Vendor MIBs are not consistent about casing. The direct lookup is
+        // case-insensitive, so a chain that broke mid-walk on the case of a
+        // parent name would yield a placeholder the lookup could resolve.
+        let text = r#"CASE-MIB DEFINITIONS ::= BEGIN
+IMPORTS OBJECT-TYPE, Integer32, enterprises FROM SNMPv2-SMI;
+
+vendorMib MODULE-IDENTITY
+    ::= { enterprises 99996 }
+
+VendorObjects OBJECT IDENTIFIER ::= { vendorMib 1 }
+
+devTable OBJECT-TYPE
+    SYNTAX Integer32
+    ACCESS read-only
+    STATUS mandatory
+    DESCRIPTION "Parent name written in a different case."
+    ::= { vendorobjects 2 }
+
+END
+"#;
+        let dir = std::env::temp_dir().join(format!("scout_fallback_case_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("CASE-MIB.txt");
+        std::fs::write(&path, text).unwrap();
+        let mut extractor = FallbackExtractor::new();
+        let (nodes, _tables) = extractor.extract_from_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let table = nodes
+            .iter()
+            .find(|n| n.name == "devTable")
+            .expect("devTable is extracted");
+        assert_eq!(
+            table.oid, "1.3.6.1.4.1.99996.1.2",
+            "the chain must resolve through `VendorObjects` despite the case \
+             difference (a placeholder means the walk broke mid-chain)"
+        );
+    }
+
+    #[test]
+    fn clause_words_do_not_shadow_real_names() {
+        // A block's own `::=` is preceded by a clause value (`STATUS
+        // mandatory`), and the loose capture pass took that word as the
+        // assigning name. First-wins then shadowed a real OID node with the
+        // same name, so objects under it resolved to the block's parent.
+        let text = r#"CLAUSE-MIB DEFINITIONS ::= BEGIN
+IMPORTS OBJECT-TYPE, Integer32, enterprises FROM SNMPv2-SMI;
+
+junkBlock OBJECT-TYPE
+    SYNTAX Integer32
+    ACCESS read-only
+    STATUS mandatory
+    DESCRIPTION "Its own assignment is preceded by `STATUS mandatory`."
+    ::= { enterprises 99990 }
+
+mandatory OBJECT IDENTIFIER ::= { enterprises 99998 }
+
+usesIt OBJECT-TYPE
+    SYNTAX Integer32
+    ACCESS read-only
+    STATUS mandatory
+    DESCRIPTION "Parent is the real `mandatory` node."
+    ::= { mandatory 5 }
+
+END
+"#;
+        let dir =
+            std::env::temp_dir().join(format!("scout_fallback_clause_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("CLAUSE-MIB.txt");
+        std::fs::write(&path, text).unwrap();
+        let mut extractor = FallbackExtractor::new();
+        let (nodes, _tables) = extractor.extract_from_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let node = nodes
+            .iter()
+            .find(|n| n.name == "usesIt")
+            .expect("usesIt is extracted");
+        assert_eq!(
+            node.oid, "1.3.6.1.4.1.99998.5",
+            "usesIt must resolve through the real `mandatory` node, not the \
+             clause word captured from junkBlock (99990)"
+        );
+    }
+
+    #[test]
     fn latin1_file_extracts_with_encoding_fallback() {
         // The fallback reader must survive Latin-1 bytes too (the loader
         // fails first, so the fallback is the last chance for these files).
@@ -911,7 +1039,8 @@ END
         let bytes: Vec<u8> = text.chars().map(|c| c as u8).collect();
         assert!(std::str::from_utf8(&bytes).is_err());
 
-        let dir = std::env::temp_dir().join("scout_fallback_latin1_test");
+        let dir =
+            std::env::temp_dir().join(format!("scout_fallback_latin1_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("LATIN1-FB-MIB.txt");
@@ -973,7 +1102,8 @@ devDescr OBJECT-TYPE
 
 END
 "#;
-        let dir = std::env::temp_dir().join("scout_fallback_cols_test");
+        let dir =
+            std::env::temp_dir().join(format!("scout_fallback_cols_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("VENDOR-TAB-MIB.txt");
@@ -1226,8 +1356,29 @@ END
     fn strip_comments_removes_dash_lines() {
         // Full-line and trailing `--` comments are removed (offsets
         // preserved by padding), outside quoted strings.
-        let stripped = FallbackExtractor::strip_comments("-- a\nkeep -- inline\n  -- b\n");
+        let content = "-- a\nkeep -- inline\n  -- b\n";
+        let stripped = FallbackExtractor::strip_comments(content);
         assert_eq!(stripped.trim(), "keep");
+        assert!(!stripped.contains('-'), "the comments must be gone");
+
+        // The padding is the whole offset-preservation guarantee: every
+        // offset a later regex computes against the stripped text must still
+        // address the same byte of the original. Assert it structurally, not
+        // through trim() (which hides the padding).
+        assert_eq!(
+            stripped.lines().count(),
+            content.lines().count(),
+            "line count is preserved"
+        );
+        for (original, cut) in content.lines().zip(stripped.lines()) {
+            assert_eq!(
+                original.len(),
+                cut.len(),
+                "line {original:?} must keep its byte length"
+            );
+        }
+        assert_eq!(&content[5..9], "keep");
+        assert_eq!(&stripped[5..9], "keep", "byte offsets stay aligned");
     }
 
     #[test]

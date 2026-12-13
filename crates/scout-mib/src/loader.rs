@@ -8,9 +8,10 @@ use super::{
 };
 
 /// A reference that stayed unresolved after the family load (a missing
-/// sibling module, a symbol the family does not define).
+/// sibling module, a symbol the family does not define). Mirrors mib-rs's
+/// `UnresolvedRef`: it covers every reference kind, not only `IMPORTS`.
 #[derive(Debug, Clone)]
-pub struct UnresolvedImport {
+pub struct UnresolvedRef {
     /// Reference category: `"import"`, `"type"`, `"oid"`, `"index"`, …
     pub kind: String,
     /// The module where the reference was used.
@@ -25,10 +26,12 @@ pub struct UnresolvedImport {
 /// reference that stayed unresolved across the whole family.
 #[derive(Debug, Default, Clone)]
 pub struct FamilyLoad {
-    /// Module name → extracted nodes and tables.
-    pub results: std::collections::HashMap<String, (Vec<MibNode>, Vec<TableInfo>)>,
+    /// Module name → extracted nodes and tables. Ordered by module name:
+    /// the index merge iterates this map, and a duplicate OID across two
+    /// modules must resolve to the same winner on every rebuild.
+    pub results: std::collections::BTreeMap<String, (Vec<MibNode>, Vec<TableInfo>)>,
     /// References unresolved across the family (degrade loudly, never silent).
-    pub unresolved: Vec<UnresolvedImport>,
+    pub unresolved: Vec<UnresolvedRef>,
 }
 
 /// Primary MIB loader using the mib-rs crate.
@@ -57,7 +60,7 @@ impl MibRsLoader {
     /// `true` if mib-rs parsed the file without fatal errors, `false` if it
     /// produced partial results or only diagnostics.
     pub fn load_file(&mut self, path: &Path) -> Result<LoadResult, String> {
-        let (content, encoding_fallback) = super::read_mib_text(path)?;
+        let (content, encoding_fallback) = super::read_mib_text(path, true)?;
 
         // Try to detect the module name from file content, fallback to filename.
         let module_name = self.detect_module_name_or_filename(&content, path);
@@ -168,16 +171,34 @@ impl MibRsLoader {
 
         match result {
             Ok(mib) => {
-                let mut results = std::collections::HashMap::new();
+                let mut results = std::collections::BTreeMap::new();
                 for name in &names {
                     if mib.module(name).is_some() {
                         results.insert(name.clone(), Self::extract_module(&mib, name));
                     }
                 }
-                let unresolved: Vec<UnresolvedImport> = mib
+                // Diagnostics stay silent (a large vendor set produces
+                // thousands, and the System Log is user-facing), so name the
+                // modules that produced no result: those keep their per-file
+                // load, and the gap is visible rather than silent.
+                let missing: Vec<&str> = names
+                    .iter()
+                    .filter(|n| !results.contains_key(n.as_str()))
+                    .map(String::as_str)
+                    .collect();
+                if !missing.is_empty() {
+                    warn!(
+                        "MIB family pass: {} of {} module(s) produced no result and keep their \
+                         per-file load: {}",
+                        missing.len(),
+                        names.len(),
+                        missing.join(", ")
+                    );
+                }
+                let unresolved: Vec<UnresolvedRef> = mib
                     .unresolved()
                     .iter()
-                    .map(|u| UnresolvedImport {
+                    .map(|u| UnresolvedRef {
                         kind: u.kind.to_string(),
                         module: u.module.clone(),
                         symbol: u.symbol.clone(),
@@ -515,14 +536,28 @@ END
 "#;
         // Baseline: the per-file pass degrades (the sibling is not in its
         // one-module source).
-        let dir = std::env::temp_dir().join("scout_loader_family");
+        let dir = std::env::temp_dir().join(format!("scout_loader_family_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let consumer_path = dir.join("VENDOR-B-MIB");
         std::fs::write(&consumer_path, consumer).unwrap();
         let solo = MibRsLoader::new().load_file(&consumer_path).unwrap();
         // The gap: mib-rs drops objects whose parent chain crosses into a
-        // module the single-module source does not contain.
+        // module the single-module source does not contain. Pin the baseline
+        // so "vendorBThing is absent" cannot be vacuously true: the file
+        // parses, and every object in it hangs off the cross-module parent,
+        // so the per-file load yields nothing usable.
+        assert!(
+            solo.primary_success,
+            "the per-file pass parses the file itself — the gap is the \
+             cross-module object, not the file"
+        );
+        assert!(
+            solo.nodes.is_empty(),
+            "every object in the module hangs off the cross-module parent, so \
+             the per-file pass yields no usable nodes: {:?}",
+            solo.nodes.iter().map(|n| &n.name).collect::<Vec<_>>()
+        );
         assert!(
             solo.nodes.iter().all(|n| n.name != "vendorBThing"),
             "per-file pass must not resolve the cross-module parent: {:?}",
@@ -606,6 +641,63 @@ END
     }
 
     #[test]
+    fn bom_prefixed_utf8_loads_via_mib_rs() {
+        // A BOM is valid UTF-8, so the strict decode used to accept it and
+        // hand U+FEFF to mib-rs, whose lexer rejects it: a BOM-prefixed
+        // export (a normal Windows vendor export) landed on the regex
+        // fallback with no annotation at all.
+        let text = r#"BOM-MIB DEFINITIONS ::= BEGIN
+IMPORTS
+    MODULE-IDENTITY, OBJECT-TYPE, Integer32, enterprises
+        FROM SNMPv2-SMI;
+
+bomMib MODULE-IDENTITY
+    LAST-UPDATED "202601010000Z"
+    ORGANIZATION "Test"
+    CONTACT-INFO "test@test.com"
+    DESCRIPTION "BOM-prefixed module."
+    ::= { enterprises 99994 }
+
+bomThing OBJECT-TYPE
+    SYNTAX Integer32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Object in a BOM-prefixed module."
+    ::= { bomMib 1 }
+END
+"#;
+        let mut bytes = b"\xEF\xBB\xBF".to_vec();
+        bytes.extend_from_slice(text.as_bytes());
+
+        let dir = std::env::temp_dir().join(format!("scout_loader_bom_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("BOM-MIB");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut loader = MibRsLoader::new();
+        let result = loader.load_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            result.primary_success,
+            "a BOM-prefixed UTF-8 file must load via mib-rs, not the fallback"
+        );
+        assert_eq!(
+            result.encoding_fallback, None,
+            "a BOM is stripped, not decoded with an encoding fallback"
+        );
+        assert!(
+            result
+                .nodes
+                .iter()
+                .any(|n| n.name == "bomThing" && n.oid == "1.3.6.1.4.1.99994.1"),
+            "the module's objects must survive: {:?}",
+            result.nodes.iter().map(|n| &n.name).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn latin1_vendor_mib_loads_with_encoding_fallback() {
         // Latin-1 vendor export: 0xE9 bytes (é), not valid UTF-8. Today it
         // fails read_to_string in both parsers and is silently skipped;
@@ -643,7 +735,7 @@ END
             "fixture must not be UTF-8"
         );
 
-        let dir = std::env::temp_dir().join("scout_loader_latin1");
+        let dir = std::env::temp_dir().join(format!("scout_loader_latin1_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("LATIN1-MIB");
