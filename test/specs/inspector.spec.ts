@@ -160,7 +160,9 @@ describe("Inspector pane", () => {
   it("shows the live value when a result row is selected", async () => {
     await expandTo(CHAIN_TO_SYSTEM);
     await selectTreeNode("sysDescr");
-    await go();
+    // The app opens on Walk, so a case that needs a single binding asks for
+    // Get by name rather than inheriting the default.
+    await go("get");
     await waitForStatus(/Get complete: \d+ bindings?/, 30000);
 
     const row = await $("[data-testid='result-row']");

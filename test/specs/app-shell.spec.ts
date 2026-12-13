@@ -1,10 +1,18 @@
-import { CHAIN_TO_MIB2, expandTo, findTreeNode, nodeCount, waitForAppReady } from "../support/helpers";
+import { CHAIN_TO_MIB2, expandTo, findTreeNode, nodeCount, setOperation, waitForAppReady } from "../support/helpers";
 
 describe("App shell (launch and layout)", () => {
   before(async () => {
     // First file to touch the UI — acts as a canary: if the agent or seeded
     // MIBs are broken, this fails loudly instead of passing silently.
     await waitForAppReady();
+  });
+
+  after(async () => {
+    // This file's persistence test leaves the app on Get Table. Reset it here,
+    // not at the end of the test: a failure between the two leaves that choice
+    // stored, and the operation is persisted, so every later spec file in this
+    // app session (and, on Windows, the next run) would open on it.
+    await setOperation("walk").catch(() => {});
   });
 
   it("launches with correct title", async () => {
@@ -42,6 +50,26 @@ describe("App shell (launch and layout)", () => {
     // UX-12: the indicator is neutral before any connection attempt; red only after a real failure.
     const text = (await (await $("[data-testid='conn-indicator']").getText())) ?? "";
     expect(text).toContain("Not connected");
+  });
+
+  it("operation select leads with Walk and keeps the chosen operation across a reload", async () => {
+    // The list is frequency-ordered: the two walks lead, adjacent so they read
+    // as a pair, and Set, the only operation that writes to the agent, is last.
+    const values: string[] = [];
+    for (const o of await $$("[data-testid='op-select'] option")) {
+      values.push((await o.getAttribute("value")) ?? "");
+    }
+    expect(values).toEqual(["walk", "bulkWalk", "get", "getNext", "getSubtree", "getTable", "set"]);
+
+    // The choice is persisted, like the theme and the panel geometry, so a
+    // reload keeps the Operation you were working in. Read it back through the
+    // app's own control: the driver's execute context sees a different
+    // localStorage instance than the app (see the theme note in
+    // menus-settings.spec.ts), so storage cannot be inspected directly.
+    await setOperation("getTable");
+    await browser.refresh();
+    await waitForAppReady();
+    expect(await (await $("[data-testid='op-select']")).getValue()).toBe("getTable");
   });
 
   it("placeholder results prompt", async () => {
