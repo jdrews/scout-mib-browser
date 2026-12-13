@@ -12,7 +12,7 @@ A fast, free, open-source SNMP MIB browser for Linux, Windows, and macOS. Point 
 >   go through issues too; every one is read.
 
 <!-- Screenshot -->
-<img width="3835" height="2159" alt="Image" src="https://github.com/user-attachments/assets/b409603b-8d59-49db-91c0-c7abd51ea5eb" />
+<img width="2400" height="1611" alt="Scout MIB Browser after a completed walk: the MIB tree on the left with sysDescr selected, the results grid in the center listing 3854 bindings from the system group, and the node inspector below the tree showing sysDescr's description, access and syntax" src="docs/images/screenshot.png" />
 
 ## What it does
 
