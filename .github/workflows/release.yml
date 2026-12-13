@@ -95,6 +95,12 @@ jobs:
 
       - run: npm ci
 
+      # Gate the six build legs on the parity check `tauri build` performs,
+      # which the Rust and frontend jobs never exercise. Cheap here, six
+      # runners' worth of wasted build time otherwise.
+      - name: Check Tauri crate/npm parity
+        run: node scripts/check-tauri-parity.mjs
+
       - name: Type check
         run: npx tsc --noEmit
 

@@ -61,6 +61,14 @@ jobs:
 
       - run: npm ci
 
+      # `tauri build` refuses to run when a Tauri npm package and its crate are
+      # not on the same major/minor, and no CI job runs tauri build, so drift
+      # used to surface only as six failed release legs (PR #206: crate 2.5.5
+      # vs npm 2.7.3). The CLI's own report prints the error and exits 0, so it
+      # cannot gate; this script compares Cargo.lock with the installed tree.
+      - name: Check Tauri crate/npm parity
+        run: node scripts/check-tauri-parity.mjs
+
       - name: Type check
         run: npm run check
 
