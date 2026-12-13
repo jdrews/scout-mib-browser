@@ -1,6 +1,22 @@
+import { DEFAULT_OPERATION, isSnmpOperation } from "./operations";
 import type { TreeNode, MibSearchResult, TargetConfig, ConnectionState, SnmpOperation, ResultSet, VariableBinding, TableInfo, TableResult, LogEntry, LogLevel, InspectorValue, ContextMenuTarget, HexViewTarget, MibNodeDetails, SnmpValue } from "./types";
 
 // ── Single reactive app state (Svelte 5 deep reactivity) ──────────────────────
+
+/** The localStorage key for the last-used Operation, spelled once: the read
+ *  below and the persist map further down both use it, so a rename cannot fix
+ *  one side and quietly break the other. */
+const OPERATION_STORAGE_KEY = "scout-op";
+
+/** The Operation to open on: the last one used, so a restart keeps what you
+ *  were working in, and Walk on a fresh profile. A stored name the select has no
+ *  option for (older build, hand-edited storage) falls back to the default
+ *  rather than rendering an empty control with no run path. */
+function initialOperation(): SnmpOperation {
+  const stored =
+    typeof localStorage !== "undefined" ? localStorage.getItem(OPERATION_STORAGE_KEY) : null;
+  return isSnmpOperation(stored) ? stored : DEFAULT_OPERATION;
+}
 
 const raw = $state({
   currentTheme: (typeof localStorage !== "undefined" ? localStorage.getItem("scout-theme") : null) || "dark" as string,
@@ -76,7 +92,7 @@ const raw = $state({
   aboutOpen: false,
   saveCredentials: false,
   connectionState: "unknown" as ConnectionState,
-  snmpOperation: "get" as SnmpOperation,
+  snmpOperation: initialOperation(),
   isExecuting: false,
   // True while a Set invoke is in flight (launch-beta/08): closing the Set
   // dialog cancels the write through the shared cancel token.
@@ -114,6 +130,7 @@ const raw = $state({
 
 const persistKeys: Record<string, string> = {
   currentTheme: "scout-theme",
+  snmpOperation: OPERATION_STORAGE_KEY,
   mibPanelWidth: "scout-mib-width",
   mibPanelOpen: "scout-mib-panel-open",
   systemLogHeight: "scout-log-height",

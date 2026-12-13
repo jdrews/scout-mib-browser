@@ -24,6 +24,10 @@
  *   `config.toml.e2e-backup`, and put back on exit — beside the file rather
  *   than in the temp dir, so a run killed before its exit handler leaves the
  *   user's config recoverable instead of deleted.
+ * - Webview storage. The UI persists panel geometry, theme and the last
+ *   operation to localStorage, which WebKitGTK keeps under XDG_DATA_HOME (macOS:
+ *   under $HOME), not in the config dir. Isolating it gives every run the
+ *   first-run layout the specs assume; see isolateWebviewStorage.
  * - Display: xvfb-run wraps the run on Linux; Windows and macOS have a real
  *   window server on a CI runner and need nothing.
  * - Readiness probes: `snmpget` (net-snmp) is absent on Windows, so agents are
@@ -167,6 +171,48 @@ function isolateConfig() {
   // per-OS layout out again: it mirrors config.rs, and a second copy of that
   // rule is how a run ends up seeding a file the app never opens.
   return scoutConfigDir();
+}
+
+/**
+ * Gives the run a private webview storage dir.
+ *
+ * The UI persists panel geometry, theme and the last-used operation to
+ * localStorage, and WebKitGTK keeps that under XDG_DATA_HOME (macOS: under
+ * $HOME), which isolating the config dir does not reach. Without this, a pane
+ * resized in the app once leaked into every run: the geometry specs then
+ * asserted overflow on a pane that had none, failing on a developer's machine
+ * and passing on a runner, which starts with no stored layout.
+ *
+ * Windows cannot isolate: the same known-folder rule that blocks rewriting
+ * %LOCALAPPDATA% for the config blocks it here, so a Windows run reads the
+ * user's storage and must not depend on the first-run layout.
+ *
+ * Call after isolateConfig: on macOS the isolation is the temp $HOME it sets.
+ */
+function isolateWebviewStorage() {
+  if (isWindows) return;
+  if (isMacOS) return; // covered by the temp HOME
+  process.env.XDG_DATA_HOME = path.join(WORK_DIR, "data");
+}
+
+/**
+ * Forces the app onto the display the run started.
+ *
+ * A developer's desktop session leaks in through the environment: GTK prefers
+ * Wayland whenever WAYLAND_DISPLAY is set, so on a Wayland machine the window
+ * maps on the user's desktop instead of the Xvfb server xvfb-run started. DOM
+ * specs cannot see it, because WebDriver drives the webview in-process, so they
+ * all pass; the wheel input the syslog scroll spec sends is XTEST on the X
+ * display, which then has no window under the pointer. That is a spec that
+ * fails on one machine, deterministically, and passes on a runner, which has no
+ * session to leak.
+ */
+function forceX11Display() {
+  if (!isLinux) return; // macOS and Windows runners have a real display, no Wayland
+  delete process.env.WAYLAND_DISPLAY;
+  delete process.env.WAYLAND_SOCKET;
+  process.env.GDK_BACKEND = "x11";
+  process.env.XDG_SESSION_TYPE = "x11";
 }
 
 /** TOML literal string: no escape processing, so Windows backslashes stay as typed. */
@@ -561,6 +607,8 @@ async function main() {
 
   ensureTestMibs();
   const seeded = seedConfig(isolateConfig());
+  isolateWebviewStorage();
+  forceX11Display();
   info(`seeded config: ${seeded}`);
 
   await startAgents(py);

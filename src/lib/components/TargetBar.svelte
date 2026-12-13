@@ -7,6 +7,7 @@
   import { RunGuard } from "$lib/runGuard";
   import { setGuard, effectiveSetOid, setDetailsFor } from "$lib/setLogic";
   import { valueDisplay } from "$lib/export";
+  import { SNMP_OPERATIONS as operations, OPERATION_LABELS as operationLabels } from "$lib/operations";
   import { pluralize } from "$lib/format";
   import type { MibSearchResult, TreeNode, SnmpOperation, VariableBinding, ResultSet, TableInfo, TableResult, MibNodeDetails } from "$lib/types";
 
@@ -50,18 +51,8 @@
   // replaced it.
   const runGuard = new RunGuard();
 
-  // Dropdown order is alphabetical by label.
-  const operations: SnmpOperation[] = ["get", "getNext", "getSubtree", "getTable", "set", "walk", "bulkWalk"];
-
-  const operationLabels: Record<SnmpOperation, string> = {
-    get: "Get",
-    getNext: "Get Next",
-    walk: "Walk",
-    bulkWalk: "Walk (Bulk)",
-    getTable: "Get Table",
-    set: "Set",
-    getSubtree: "Get Subtree",
-  };
+  // The operation list and its labels live in $lib/operations: the store needs
+  // the same names to validate the persisted value.
 
   function onHostInput(e: Event) {
     const val = (e.target as HTMLInputElement).value;

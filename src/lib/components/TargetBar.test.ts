@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { render, fireEvent, screen, waitFor, cleanup } from "@testing-library/svelte";
 import TargetBar from "./TargetBar.svelte";
 import { S } from "$lib/stores.svelte";
+import { DEFAULT_OPERATION } from "$lib/operations";
 import { invoke } from "@tauri-apps/api/core";
 import type { ResultSet, VariableBinding } from "$lib/types";
 
@@ -187,5 +188,42 @@ describe("TargetBar cancelled GetNext keeps data (launch-beta/08)", () => {
     await waitFor(() => expect(S.statusText).toMatch(/cancelled/i));
     expect(S.executionBindings.map((b) => b.oid)).toEqual(["1.3.6.1.2.1.1.1.0"]);
     expect(S.statusText).toContain("1 binding kept");
+  });
+});
+
+describe("operation select (walk default)", () => {
+  afterEach(() => {
+    cleanup();
+    S.snmpOperation = DEFAULT_OPERATION;
+  });
+
+  it("offers the operations in frequency order, Walk first and Set last", () => {
+    const { container } = render(TargetBar);
+    const select = container.querySelector("[data-testid='op-select']") as HTMLSelectElement;
+    expect(Array.from(select.options).map((o) => o.value)).toEqual([
+      "walk",
+      "bulkWalk",
+      "get",
+      "getNext",
+      "getSubtree",
+      "getTable",
+      "set",
+    ]);
+    // The two walks read as a pair; the only write operation is last.
+    expect(select.options[0].textContent).toBe("Walk");
+    expect(select.options[1].textContent).toBe("Walk (Bulk)");
+    expect(select.options[select.options.length - 1].textContent).toBe("Set");
+  });
+
+  it("shows the store's operation on the closed control", async () => {
+    // The select is closed most of the time, so its visible label is the whole
+    // story: it must follow the store, which opens on Walk.
+    S.snmpOperation = "walk";
+    const { container } = render(TargetBar);
+    const select = container.querySelector("[data-testid='op-select']") as HTMLSelectElement;
+    expect(select.value).toBe("walk");
+
+    S.snmpOperation = "get";
+    await waitFor(() => expect(select.value).toBe("get"));
   });
 });

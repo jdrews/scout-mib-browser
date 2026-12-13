@@ -1,4 +1,4 @@
-import { CHAIN_TO_SYSTEM, expandTo, oidInputValue, resultsBodyHasText, selectTreeNode, typeOid, waitForAppReady, waitForStatus, waitForTreeNode } from "../support/helpers";
+import { CHAIN_TO_SYSTEM, expandTo, oidInputValue, resultsBodyHasText, selectTreeNode, setOperation, typeOid, waitForAppReady, waitForStatus, waitForTreeNode } from "../support/helpers";
 
 describe("Address bar (autocomplete)", () => {
   before(async () => {
@@ -100,6 +100,9 @@ describe("Address bar (autocomplete)", () => {
     // syntax at the bare OID, the agent's noSuchObject surfaces as a NULL
     // binding with a warning). Require exactly 1 binding so a 0-binding
     // result can't satisfy the status wait with an empty results body.
+    // Get is asked for by name: the app opens on Walk, and the operation is
+    // persisted, so this spec must not inherit whatever ran last.
+    await setOperation("get");
     await (await $("[data-testid='go-btn']")).click();
     await waitForStatus(/Get complete: 1 binding/, 30000);
     // The virtualizer renders rows on its own ResizeObserver cycle, which

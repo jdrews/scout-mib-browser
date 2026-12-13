@@ -215,7 +215,7 @@ export async function expandTo(names: string[]): Promise<void> {
   }
 }
 
-/** Sets the operation dropdown to `op` (get/getNext/walk/bulkWalk/set). */
+/** Sets the operation dropdown to `op` (walk/bulkWalk/get/getNext/getSubtree/getTable/set). */
 export async function setOperation(op: string): Promise<void> {
   // selectByAttribute clicks the <option>, which this driver does not turn
   // into a value change on a closed <select>. Set the value and fire the
