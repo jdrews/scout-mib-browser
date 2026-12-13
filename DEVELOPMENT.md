@@ -170,6 +170,39 @@ sudo dnf install xorg-x11-server-Xvfb mesa-libgbm \
   libXcomposite libXdamage libXrandr
 ```
 
+**Python (every platform):**
+
+The suite starts mock SNMP agents in Python, so the harness needs Python
+packages alongside the OS ones:
+
+```bash
+python3 -m pip install snmpsim pysmi cryptography   # `python -m pip` on Windows
+python3 -m pip install python-xlib                  # Linux only
+```
+
+- `snmpsim` — the mock agent (`scripts/snmpsim-test.py`) every spec walks
+  against. Missing, the agent dies on import and the run fails with
+  `did not answer on port ... within 30 probes`; with no Python at all the
+  harness dies up front: `The e2e suite needs snmpsim:
+  pip install snmpsim pysmi cryptography`.
+- `pysmi` — a runtime dep of snmpsim's responder that snmpsim's metadata does
+  not declare, so `pip install snmpsim` alone yields an agent that cannot
+  start; the failure surfaces as an agent timeout ~30 probes later.
+- `cryptography` — snmpsim >= 1.5 configures its default USM user with
+  privacy, and the responder exits at startup without this package.
+- `pysnmp` — used by the readiness probe (`scripts/snmp-probe.py`); it ships
+  with snmpsim, no separate install. Missing, the probe exits 2 and the
+  harness falls back to a 3 s grace period per agent — slower, not broken.
+- `python-xlib` — Linux only: `test/specs/system-log.spec.ts` sends real
+  mouse-wheel events to the X server; that spec's wheel helper fails on
+  `from Xlib import ...` without it.
+
+The harness picks the interpreter itself — `python3` on Linux/macOS, `python`
+on Windows, `py -3` as the last resort — so install the packages for whichever
+it finds. On a PEP 668 distro (recent Fedora/Ubuntu), system Python refuses
+`pip install`: add `--break-system-packages`, as CI does, or use a venv the
+harness's interpreter resolution will reach.
+
 ### Running Tests
 
 | Script | Command | Description |
@@ -186,13 +219,16 @@ if missing), starts the mock SNMP agents, starts Vite on port 5173, runs WDIO,
 and cleans up all processes and temp files on both success and failure.
 
 It is Node, not bash, so the same harness runs on Linux, Windows, and macOS.
-Three things differ per platform, and the harness is where they are handled:
+Two things differ per platform, and the harness is where they are handled:
 
 | | Linux | Windows | macOS |
 |---|---|---|---|
 | Config isolation | temp `XDG_CONFIG_HOME` | not isolatable: seeds the real `%LOCALAPPDATA%\scout`; an existing config is parked there as `config.toml.e2e-backup` and put back on exit, and a config the run seeded where the user had none is deleted (`SHGetKnownFolderPath` ignores a rewritten `%LOCALAPPDATA%`) | temp `HOME` |
 | Display | `xvfb-run` | none needed | none needed |
-| Agent readiness probe | `scripts/snmp-probe.py` (pysnmp) on all three; `snmpget` is absent off Linux | | |
+
+The third piece of platform plumbing is identical on all three: agent
+readiness is probed with `scripts/snmp-probe.py` (pysnmp), because `snmpget`
+(net-snmp) is absent off Linux.
 
 ### Cross-platform smoke lane
 
