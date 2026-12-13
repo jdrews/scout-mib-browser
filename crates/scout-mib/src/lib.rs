@@ -6,6 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use tracing::{error, info, warn};
 
+/// The OID form of a fallback placeholder (`.unknown.<parent>.<n>`,
+/// `.fallback.<name>`): an unresolvable node that must never render as a
+/// queryable tree row (see the Unresolved group in `build_tree`).
+fn is_placeholder_oid(oid: &str) -> bool {
+    oid.starts_with(".unknown.") || oid.starts_with(".fallback.")
+}
+
 pub use fallback::FallbackExtractor;
 pub use loader::MibRsLoader;
 
@@ -1099,6 +1106,7 @@ impl Resolver {
         if let Some(direct) = derived.children.get("") {
             let nodes: Vec<&MibNode> = direct
                 .iter()
+                .filter(|oid| !is_placeholder_oid(oid))
                 .filter_map(|oid| self.oid_index.get(oid))
                 .collect();
             roots.extend(self.sort_nodes(&nodes));
@@ -1107,9 +1115,37 @@ impl Resolver {
             derived
                 .orphan_roots
                 .iter()
+                .filter(|oid| !is_placeholder_oid(oid))
                 .filter_map(|oid| self.oid_index.get(oid)),
         );
         roots
+    }
+
+    /// Unresolved nodes: the fallback placeholder nodes of one MIB, as
+    /// shallow rows sorted by name. Rendered under the per-MIB "Unresolved"
+    /// group — never as queryable rows.
+    fn unresolved_group(&self, mib_name: &str) -> Vec<TreeNode> {
+        let mut nodes: Vec<&MibNode> = self
+            .oid_index
+            .values()
+            .filter(|n| is_placeholder_oid(&n.oid) && n.mib_name == mib_name)
+            .collect();
+        nodes.sort_by(|a, b| a.name.cmp(&b.name));
+        nodes
+            .iter()
+            .map(|n| self.build_tree_node_shallow(n, false))
+            .collect()
+    }
+
+    /// MIB names that carry unresolved placeholder nodes, sorted.
+    fn mibs_with_unresolved(&self) -> Vec<String> {
+        self.oid_index
+            .values()
+            .filter(|n| is_placeholder_oid(&n.oid))
+            .map(|n| n.mib_name.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     /// Builds a hierarchical tree of all loaded MIB nodes (shallow — no children).
@@ -1160,6 +1196,25 @@ impl Resolver {
                 access: None,
                 has_children: true,
                 children: leaves,
+            });
+        }
+
+        // Unresolved nodes: placeholder OIDs are never queryable rows, so
+        // they group under one "Unresolved" node per MIB, at the bottom.
+        for mib in self.mibs_with_unresolved() {
+            let children = self.unresolved_group(&mib);
+            if children.is_empty() {
+                continue;
+            }
+            subtrees.push(TreeNode {
+                oid: format!("__unresolved__:{}", mib),
+                name: "Unresolved".to_string(),
+                syntax_type: None,
+                mib_name: mib,
+                is_table: false,
+                access: None,
+                has_children: true,
+                children,
             });
         }
 
@@ -1342,6 +1397,10 @@ impl Resolver {
             }
             leaves.sort_by(|a, b| a.name.cmp(&b.name));
             return leaves;
+        }
+
+        if let Some(mib) = parent_oid.strip_prefix("__unresolved__:") {
+            return self.unresolved_group(mib);
         }
 
         let mut result: Vec<TreeNode> = Vec::new();
@@ -2276,6 +2335,99 @@ END
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].name, "loneLeaf");
         assert_eq!(children[0].oid, "2");
+    }
+
+    #[test]
+    fn build_tree_groups_unresolved_nodes_per_mib() {
+        let mut resolver = Resolver::default();
+        insert(
+            &mut resolver,
+            "1.3.6.1.2.1.1",
+            "system",
+            SyntaxType::ObjectIdentifier,
+        );
+        insert_named(
+            &mut resolver,
+            ".unknown.vendorObjects.2",
+            "devTable",
+            SyntaxType::Table,
+            "VENDOR-A-MIB",
+        );
+        insert_named(
+            &mut resolver,
+            ".fallback.mysteryObj",
+            "mysteryObj",
+            SyntaxType::OctetString,
+            "VENDOR-A-MIB",
+        );
+        insert_named(
+            &mut resolver,
+            ".unknown.otherParent.7",
+            "oddObj",
+            SyntaxType::Integer32,
+            "VENDOR-B-MIB",
+        );
+
+        let tree = resolver.build_tree();
+
+        // Placeholder OIDs never render as queryable rows: not at the top
+        // level, not inside "other".
+        assert!(
+            !tree
+                .iter()
+                .any(|n| n.oid.starts_with(".unknown.") || n.oid.starts_with(".fallback.")),
+            "placeholder OIDs at the tree top level"
+        );
+        if let Some(other) = tree.iter().find(|n| n.oid == "__other__") {
+            assert!(
+                other
+                    .children
+                    .iter()
+                    .all(|c| !c.oid.starts_with(".unknown.") && !c.oid.starts_with(".fallback.")),
+                "placeholder OIDs leaked into the other folder"
+            );
+        }
+
+        // One Unresolved group per MIB, carrying the placeholder names.
+        let groups: Vec<&TreeNode> = tree
+            .iter()
+            .filter(|n| n.oid.starts_with("__unresolved__:"))
+            .collect();
+        assert_eq!(groups.len(), 2);
+        let group_a = groups
+            .iter()
+            .find(|g| g.mib_name == "VENDOR-A-MIB")
+            .expect("VENDOR-A-MIB group");
+        assert_eq!(group_a.name, "Unresolved");
+        let names: Vec<&str> = group_a.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["devTable", "mysteryObj"]);
+        let group_b = groups
+            .iter()
+            .find(|g| g.mib_name == "VENDOR-B-MIB")
+            .expect("VENDOR-B-MIB group");
+        assert_eq!(group_b.children.len(), 1);
+    }
+
+    #[test]
+    fn get_children_serves_unresolved_group() {
+        let mut resolver = Resolver::default();
+        insert_named(
+            &mut resolver,
+            ".unknown.vendorObjects.2",
+            "devTable",
+            SyntaxType::Table,
+            "VENDOR-A-MIB",
+        );
+        insert_named(
+            &mut resolver,
+            ".fallback.mysteryObj",
+            "mysteryObj",
+            SyntaxType::OctetString,
+            "VENDOR-A-MIB",
+        );
+        let children = resolver.get_children("__unresolved__:VENDOR-A-MIB");
+        let names: Vec<&str> = children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["devTable", "mysteryObj"]);
     }
 
     #[test]
