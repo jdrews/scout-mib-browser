@@ -105,6 +105,9 @@
       case "connection":
         S.connectionPanelOpen = true;
         break;
+      case "about":
+        S.aboutOpen = true;
+        break;
     }
   }
 
@@ -126,6 +129,8 @@
         <li role="none"><a role="menuitem" tabindex="-1" data-testid="menu-add-mib-dir" onkeydown={(e) => onItemKeydown(e, "file")} onclick={() => handleAction("add-mib-directory")}>Add MIB Directory…</a></li>
         <li role="separator" aria-orientation="horizontal" aria-hidden="true" class="my-1 h-px bg-base-300"></li>
         <li role="none"><a role="menuitem" tabindex="-1" data-testid="menu-manage-mibs" onkeydown={(e) => onItemKeydown(e, "file")} onclick={() => handleAction("manage-mibs")}>Manage MIBs…</a></li>
+        <li role="separator" aria-orientation="horizontal" aria-hidden="true" class="my-1 h-px bg-base-300"></li>
+        <li role="none"><a role="menuitem" tabindex="-1" data-testid="menu-about" onkeydown={(e) => onItemKeydown(e, "file")} onclick={() => handleAction("about")}>About…</a></li>
       </ul>
     {/if}
   </div>

@@ -288,6 +288,10 @@ fn main() {
 
     let builder = tauri::Builder::default();
 
+    // Opens external links (About dialog's GitHub releases page) in the
+    // system browser; window.open is blocked in the Tauri webview.
+    let builder = builder.plugin(tauri_plugin_opener::init());
+
     #[cfg(feature = "wdio")]
     let builder = builder.plugin(tauri_plugin_wdio_webdriver::init());
 

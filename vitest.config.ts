@@ -1,8 +1,12 @@
 import { svelte, vitePreprocess } from "@sveltejs/vite-plugin-svelte";
 import { defineConfig } from "vitest/config";
 import path from "path";
+import { shortCommitHash } from "./scripts/commit-hash.mjs";
 
 export default defineConfig({
+  define: {
+    __SCOUT_COMMIT__: JSON.stringify(shortCommitHash()),
+  },
   plugins: [
     svelte({
       preprocess: vitePreprocess(),
