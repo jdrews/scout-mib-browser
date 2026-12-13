@@ -14,7 +14,7 @@
   import { S } from "$lib/stores.svelte";
   import { pluralize } from "$lib/format";
   import { refreshMibState } from "$lib/mibManager";
-  import { applyWebviewZoom, clampZoom, zoomIn, zoomLabel, zoomOut, zoomReset } from "$lib/zoom";
+  import { applyWebviewZoom, clampZoom, zoomIn, zoomLabel, zoomOut, zoomReset, ZOOM_MAX, ZOOM_MIN } from "$lib/zoom";
   import { configRead, mibLoad, logAppend } from "$lib/tauriCommands";
 
   let connState = $derived(S.connectionState);
@@ -185,13 +185,15 @@
       </button>
 
       <!-- Whole-UI zoom (ui-zoom/01): compact +/− cluster right of the theme
-           toggle; the % label is the current level and resets to 100 %. -->
+           toggle; the % label is the current level and resets to 100 %. All
+           three controls share the btn-sm height; shortcuts read as in the
+           View menu; the ends of the range disable their button. -->
       <div class="flex items-center gap-0.5" data-testid="zoom-controls">
-        <button data-testid="zoom-out" aria-label="Zoom out" title="Zoom out (Ctrl+-)" class="btn btn-ghost btn-circle btn-sm" onclick={() => void zoomOut()}>
+        <button data-testid="zoom-out" aria-label="Zoom out" title="Zoom out (Ctrl −)" class="btn btn-ghost btn-circle btn-sm" onclick={() => void zoomOut()} disabled={S.zoom <= ZOOM_MIN}>
           <Minus class="w-4 h-4" />
         </button>
-        <button data-testid="zoom-level" class="btn btn-ghost btn-sm min-h-0 h-6 px-1" onclick={() => void zoomReset()} title="Reset zoom (Ctrl+0)">{zoomLabel(S.zoom)}</button>
-        <button data-testid="zoom-in" aria-label="Zoom in" title="Zoom in (Ctrl+=)" class="btn btn-ghost btn-circle btn-sm" onclick={() => void zoomIn()}>
+        <button data-testid="zoom-level" class="btn btn-ghost btn-sm min-w-0 px-2" onclick={() => void zoomReset()} title="Reset zoom (Ctrl 0)">{zoomLabel(S.zoom)}</button>
+        <button data-testid="zoom-in" aria-label="Zoom in" title="Zoom in (Ctrl +)" class="btn btn-ghost btn-circle btn-sm" onclick={() => void zoomIn()} disabled={S.zoom >= ZOOM_MAX}>
           <Plus class="w-4 h-4" />
         </button>
       </div>

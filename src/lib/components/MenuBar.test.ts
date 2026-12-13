@@ -108,4 +108,16 @@ describe("MenuBar zoom items (ui-zoom/01)", () => {
     expect(S.zoom).toBe(1);
     expect(S.viewMenuOpen).toBe(false);
   });
+
+  it("Zoom in is disabled at the top of the range", async () => {
+    mockedInvoke.mockResolvedValue(undefined);
+    S.zoom = 2;
+    const { container } = render(MenuBar);
+    const menu = await openMenu(container, "view");
+    const zoomIn = menu.querySelector('[data-testid="menu-zoom-in"]')!;
+    expect(zoomIn.getAttribute("aria-disabled")).toBe("true");
+    await fireEvent.click(zoomIn);
+    expect(S.zoom).toBe(2);
+    expect(mockedInvoke).not.toHaveBeenCalled();
+  });
 });

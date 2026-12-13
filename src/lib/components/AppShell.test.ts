@@ -209,6 +209,21 @@ describe("AppShell zoom (ui-zoom/01)", () => {
     await waitFor(() => expect(level.textContent).toContain("100 %"));
   });
 
+  it("the cluster disables its button at the ends of the range", async () => {
+    S.zoom = 2;
+    render(AppShell);
+    await screen.findByTestId("zoom-level");
+    expect((screen.getByTestId("zoom-in") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("zoom-out") as HTMLButtonElement).disabled).toBe(false);
+    cleanup();
+
+    S.zoom = 0.5;
+    render(AppShell);
+    await screen.findByTestId("zoom-level");
+    expect((screen.getByTestId("zoom-out") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("zoom-in") as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it("restores the saved zoom from config on startup", async () => {
     mockedInvoke.mockImplementation((cmd: string) => {
       if (cmd === "mib_tree") return Promise.resolve([]);
