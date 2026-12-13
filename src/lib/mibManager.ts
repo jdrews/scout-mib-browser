@@ -64,6 +64,32 @@ export async function addMibDirectory(): Promise<void> {
   }
 }
 
+/** Config-hygiene comparison key for a MIB path: folds Windows separators
+ * and resolves `.`/`..` segments, so `mibs/IF-MIB` and `mibs\IF-MIB` count
+ * once. The honest limit: JS has no canonicalize, so this cannot see on-disk
+ * case sensitivity or symlinks — it keeps one path from being written to the
+ * config twice, and the backend remains the place that decides file identity. */
+function configPathKey(path: string): string {
+  const slashed = path.replace(/\\/g, "/");
+  const drive = /^([a-zA-Z]):/.exec(slashed);
+  const rest = drive ? slashed.slice(2) : slashed;
+  const absolute = rest.startsWith("/");
+  const segments: string[] = [];
+  for (const seg of rest.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (segments.length > 0 && segments[segments.length - 1] !== "..") segments.pop();
+      else if (!absolute) segments.push(seg);
+      continue;
+    }
+    segments.push(seg);
+  }
+  // The `X:` form is unambiguously a Windows drive, whose letters are not
+  // case-sensitive; POSIX case is left alone.
+  const prefix = drive ? drive[1].toLowerCase() + ":" : absolute ? "/" : "";
+  return prefix + segments.join("/");
+}
+
 /** Picks MIB files, appends them to the config (dedup), loads the full
  * configured set, and refreshes the MIB state. */
 export async function addMibFiles(): Promise<void> {
@@ -75,8 +101,12 @@ export async function addMibFiles(): Promise<void> {
     const config = await configRead();
     const dirs = config.mib?.directories ?? [];
     const files = config.mib?.files ?? [];
+    const seen = new Set(files.map(configPathKey));
     for (const f of selected) {
-      if (!files.includes(f)) files.push(f);
+      const key = configPathKey(f);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      files.push(f);
     }
     await configWrite("mib.files", files);
 

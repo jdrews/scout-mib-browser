@@ -118,6 +118,22 @@ describe("addMibFiles", () => {
     expect(mockedConfigWrite).toHaveBeenCalledWith("mib.files", ["/file.mib", "/new.mib"]);
     expect(mockedMibLoad).toHaveBeenCalledWith(["/dir"], ["/file.mib", "/new.mib"]);
   });
+
+  it("dedups a file configured under a different spelling", async () => {
+    // The same file, spelled two ways: a hand-edited config carries
+    // `mibs/IF-MIB` (forward slashes are legal on Windows) and `C:/mibs/...`,
+    // the picker returns `mibs\IF-MIB` and `C:\mibs\...`. String includes()
+    // wrote both entries; the load side dedups them to one module, so the
+    // settings list carried an entry resolving to a file already configured.
+    mockedOpenFiles.mockResolvedValue(["mibs\\IF-MIB", "C:\\mibs\\IF-MIB"]);
+    mockedConfigRead.mockResolvedValue({
+      mib: { directories: [], files: ["mibs/IF-MIB", "C:/mibs/IF-MIB"] },
+    });
+
+    await addMibFiles();
+
+    expect(mockedConfigWrite).toHaveBeenCalledWith("mib.files", ["mibs/IF-MIB", "C:/mibs/IF-MIB"]);
+  });
 });
 
 describe("unloadMibs", () => {

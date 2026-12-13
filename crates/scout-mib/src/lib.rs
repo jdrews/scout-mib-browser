@@ -566,8 +566,9 @@ impl Resolver {
     ) -> LoadPlan {
         // Collect candidate files across all directories, deduped by path.
         // `present` is keyed by the path as configured (the UI shows it, and
-        // `unload_mibs_by_paths` looks modules up by it); `by_key` dedupes on
-        // the resolved path, so one file cannot enter twice under two spellings.
+        // `unload_mibs_by_paths` keys its lookup map by it); `by_key` dedupes
+        // on the resolved path, so one file cannot enter twice under two
+        // spellings.
         let mut present: BTreeMap<String, (PathBuf, FileStamp)> = BTreeMap::new();
         let mut by_key: HashMap<String, String> = HashMap::new();
         for dir_str in directories {
@@ -660,7 +661,8 @@ impl Resolver {
     /// sensitive) distinguishing `Foo` from `foo`, as it should. Only the
     /// verbatim-path prefix Windows adds is trimmed, since it is not part of the
     /// location. Used for comparison only: `loaded_files` keeps the path as
-    /// configured, which the UI shows and `unload_mibs_by_paths` looks up.
+    /// configured, which the UI shows, and `unload_mibs_by_paths` resolves
+    /// both sides through this key.
     fn path_key(path: &Path) -> String {
         let resolved = std::fs::canonicalize(path).unwrap_or_else(|e| {
             // Comparison falls back to the spelling as written, which is exactly
@@ -1069,17 +1071,27 @@ impl Resolver {
     /// Unloads the modules that the given file paths resolve to, reusing the
     /// per-module removal.
     ///
-    /// Path-based: each path maps to a module name via `loaded_files`. Paths
-    /// that resolve to the same module (a duplicate-module pair) unload the
-    /// whole merged module once — the node index tags nodes by module name
-    /// only, so per-file precision is not available for shared modules.
+    /// Path-based: each path resolves to a module name through `loaded_files`
+    /// by [`Self::path_key`], not by string — the requested spelling (a
+    /// hand-edited config) may differ from the stored one the same way two
+    /// config entries can, and the load path already treats them as one file.
+    /// Paths that resolve to the same module (a duplicate-module pair) unload
+    /// the whole merged module once — the node index tags nodes by module
+    /// name only, so per-file precision is not available for shared modules.
     /// Unknown paths are skipped. Returns the number of modules unloaded.
     pub fn unload_mibs_by_paths(&mut self, paths: &[String]) -> usize {
+        // One canonicalize pass over the stored paths per call, N being a few
+        // hundred files — nothing next to the index swap each unload triggers.
+        let by_key: HashMap<String, &String> = self
+            .loaded_files
+            .iter()
+            .map(|(stored, name)| (Self::path_key(Path::new(stored)), name))
+            .collect();
         let mut names: Vec<String> = Vec::new();
         for path in paths {
-            if let Some(name) = self.loaded_files.get(path) {
-                if !names.iter().any(|n| n == name) {
-                    names.push(name.clone());
+            if let Some(name) = by_key.get(&Self::path_key(Path::new(path))) {
+                if !names.iter().any(|n| n == *name) {
+                    names.push((*name).clone());
                 }
             }
         }
@@ -2596,6 +2608,39 @@ END
             .filter(|m| m.mib_name == "A-MIB")
             .count();
         assert_eq!(count, 1, "one entry per file, whatever the spelling");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unload_by_spelling_resolves_to_the_stored_module() {
+        // The load path's identity rule has to reach the unload path too.
+        // The file enters under the directory spelling (first spelling wins),
+        // so a lookup of the hand-edited `..` spelling by string misses and
+        // silently unloads nothing — `Unloaded 0 MIBs` with the module still
+        // in the tree. Both sides go through `path_key`, like load does.
+        let (dirs, _files, tmp) = load_fixture("unload_spelling");
+        let spelled = format!("{}/dir-a/../dir-a/A-MIB", tmp.display());
+        let mut resolver = Resolver::default();
+        resolver.load(&dirs, &[spelled.clone()]);
+
+        let count = resolver
+            .loaded_mibs()
+            .iter()
+            .filter(|m| m.mib_name == "A-MIB")
+            .count();
+        assert_eq!(count, 1, "deduped by resolved path on load");
+
+        let unloaded = resolver.unload_mibs_by_paths(&[spelled]);
+        assert_eq!(unloaded, 1, "the `..` spelling resolves to the stored file");
+        assert_eq!(
+            resolver
+                .loaded_mibs()
+                .iter()
+                .filter(|m| m.mib_name == "A-MIB")
+                .count(),
+            0,
+            "module is gone"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
