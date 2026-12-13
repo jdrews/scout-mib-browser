@@ -1,7 +1,7 @@
 # Vendor MIB loading: parent chains, module families, encoding fallback
 
 **Date:** 2026-12-13
-**Status:** Draft (implements launch-beta tickets 17 and 18)
+**Status:** Implemented (launch-beta tickets 17 and 18, PR #218)
 **Branch:** `feat/vendor-mib-loading`
 
 ## Purpose
@@ -248,3 +248,37 @@ Shipped on `feat/vendor-mib-loading`; deltas from the plan above:
 - **Encoding**: shared `read_mib_text` helper (strict UTF-8, then
   windows-1252 lossy) used by both parsers; recorded per file, surfaced as
   `encodingFallback`.
+
+### Review round (2026-12-13, pre-merge)
+
+Findings from the PR review, and what shipped:
+
+- **BOM stripping is implemented, not assumed.** The risk section above
+  claimed "BOM-prefixed UTF-8 is detected by the strict path"; the strict
+  path accepts a BOM (it is valid UTF-8) and hands `U+FEFF` to the parsers,
+  and mib-rs's lexer rejects it — a BOM-prefixed export landed on the regex
+  fallback. `read_mib_text` now strips the leading BOM, tested.
+- **Deterministic family merge.** `FamilyLoad::results` is a `BTreeMap`: the
+  index merge iterates it, so a duplicate OID across two modules resolves to
+  the same winner on every rebuild (the `rebuild_indexes` contract).
+- **Family merge is unconditional** — a deliberate deviation from "replace
+  the per-file result when it yields more nodes". Node count is a weak proxy
+  (a permissive family parse can win on volume, not quality); family nodes
+  come from the same extractor with strictly more context. The duplicate
+  module-name case this leaves open is pinned by a test: one text per module
+  name, path order, stable across loads.
+- **Diagnostics stay silent in the family pass** (the spec said non-silent):
+  a large vendor set produces thousands of diagnostics and the System Log is
+  user-facing. In their place, the modules that produced no family result
+  are named in one warning — they keep their per-file load.
+- **`__`-prefixed rows are non-selectable**, not just `__unresolved__:` —
+  which also removes the pre-existing `__other__` "Invalid OID" dead end.
+- **Symbol-table hygiene**: clause words (`STATUS current`) are no longer
+  captured as assignment names inside blocks that own their `::=`, and the
+  chain walk matches parent names case-insensitively, like the direct
+  lookup.
+- **One warning per encoding fallback**: the family pass re-reads files
+  quietly; the per-file pass owns the annotation.
+- **Unresolved grouping is O(nodes)** per tree build: placeholders are
+  bucketed by MIB in the derived snapshot instead of a full index scan per
+  group.
