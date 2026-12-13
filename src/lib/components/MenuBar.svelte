@@ -3,6 +3,7 @@
   import { Check } from "lucide-svelte";
   import { S } from "$lib/stores.svelte";
   import { addMibDirectory } from "$lib/mibManager";
+  import { zoomIn, zoomLabel, zoomOut, zoomReset, ZOOM_MAX, ZOOM_MIN } from "$lib/zoom";
 
   type MenuName = "file" | "view" | "settings";
 
@@ -108,6 +109,9 @@
       case "about":
         S.aboutOpen = true;
         break;
+      case "zoom-reset":
+        await zoomReset();
+        break;
     }
   }
 
@@ -159,6 +163,16 @@
             </span>
           </a>
         </li>
+        <li role="separator" aria-orientation="horizontal" aria-hidden="true" class="my-1 h-px bg-base-300"></li>
+        <!-- Current zoom as a section label (ui-zoom/01), the same
+             role="group" home the Settings log-level label uses. -->
+        <li role="group" aria-label="Zoom"><span class="px-3 py-1 text-xs font-medium text-base-content/60">Zoom {zoomLabel(S.zoom)}</span></li>
+        <!-- Zoom in/out keep the menu open for repeated clicks, like a
+             browser's zoom menu; Reset closes. The range ends disable their
+             item (aria-disabled + muted), so the bounds are visible. -->
+        <li role="none"><a role="menuitem" tabindex="-1" data-testid="menu-zoom-in" aria-disabled={S.zoom >= ZOOM_MAX ? "true" : "false"} class={S.zoom >= ZOOM_MAX ? "opacity-40" : ""} onkeydown={(e) => onItemKeydown(e, "view")} onclick={(e) => { e.preventDefault(); e.stopPropagation(); if (S.zoom < ZOOM_MAX) void zoomIn(); }}><span class="flex items-center justify-between gap-4"><span>Zoom in</span><span class="text-xs text-base-content/60">Ctrl +</span></span></a></li>
+        <li role="none"><a role="menuitem" tabindex="-1" data-testid="menu-zoom-out" aria-disabled={S.zoom <= ZOOM_MIN ? "true" : "false"} class={S.zoom <= ZOOM_MIN ? "opacity-40" : ""} onkeydown={(e) => onItemKeydown(e, "view")} onclick={(e) => { e.preventDefault(); e.stopPropagation(); if (S.zoom > ZOOM_MIN) void zoomOut(); }}><span class="flex items-center justify-between gap-4"><span>Zoom out</span><span class="text-xs text-base-content/60">Ctrl −</span></span></a></li>
+        <li role="none"><a role="menuitem" tabindex="-1" data-testid="menu-zoom-reset" onkeydown={(e) => onItemKeydown(e, "view")} onclick={() => handleAction("zoom-reset")}><span class="flex items-center justify-between gap-4"><span>Reset zoom</span><span class="text-xs text-base-content/60">Ctrl 0</span></span></a></li>
       </ul>
     {/if}
   </div>

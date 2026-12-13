@@ -32,7 +32,9 @@ describe("MenuBar menu role nesting (launch-beta/13)", () => {
     const menu = await openMenu(container, "view");
     expect(menu).toBeTruthy();
     const items = menu.querySelectorAll(":scope > li");
-    expect(items.length).toBe(2);
+    // 2 pane toggles + separator + zoom label group + 3 zoom items
+    // (ui-zoom/01).
+    expect(items.length).toBe(7);
     for (const li of items) {
       expect(["none", "separator", "group"]).toContain(li.getAttribute("role"));
     }
@@ -62,5 +64,60 @@ describe("MenuBar menu role nesting (launch-beta/13)", () => {
     const group = menu.querySelector('[role="group"]')!;
     expect(group.textContent).toContain("System Log Level");
     expect(group.getAttribute("aria-label")).toBe("System Log Level");
+  });
+});
+
+// ui-zoom/01: the View menu is the keyboard-convention home for zoom —
+// Zoom in / Zoom out / Reset zoom with the current level shown.
+describe("MenuBar zoom items (ui-zoom/01)", () => {
+  afterEach(() => {
+    cleanup();
+    S.viewMenuOpen = false;
+    S.zoom = 1;
+    mockedInvoke.mockReset();
+  });
+
+  it("the View menu shows the current zoom level", async () => {
+    S.zoom = 1.3;
+    const { container } = render(MenuBar);
+    const menu = await openMenu(container, "view");
+    const group = menu.querySelector('[role="group"]')!;
+    expect(group.textContent).toContain("Zoom 130 %");
+  });
+
+  it("Zoom in steps by 10 % and persists, keeping the menu open", async () => {
+    mockedInvoke.mockResolvedValue(undefined);
+    const { container } = render(MenuBar);
+    const menu = await openMenu(container, "view");
+    await fireEvent.click(menu.querySelector('[data-testid="menu-zoom-in"]')!);
+    expect(S.zoom).toBe(1.1);
+    expect(mockedInvoke).toHaveBeenCalledWith("config_write", {
+      path: "ui.zoom",
+      value: 1.1,
+    });
+    // Repeated clicks are the point: the menu stays open (browser behaviour).
+    expect(container.querySelector('[data-testid="menu-zoom-out"]')).toBeTruthy();
+  });
+
+  it("Reset zoom returns to 100 % and closes the menu", async () => {
+    mockedInvoke.mockResolvedValue(undefined);
+    S.zoom = 1.4;
+    const { container } = render(MenuBar);
+    const menu = await openMenu(container, "view");
+    await fireEvent.click(menu.querySelector('[data-testid="menu-zoom-reset"]')!);
+    expect(S.zoom).toBe(1);
+    expect(S.viewMenuOpen).toBe(false);
+  });
+
+  it("Zoom in is disabled at the top of the range", async () => {
+    mockedInvoke.mockResolvedValue(undefined);
+    S.zoom = 2;
+    const { container } = render(MenuBar);
+    const menu = await openMenu(container, "view");
+    const zoomIn = menu.querySelector('[data-testid="menu-zoom-in"]')!;
+    expect(zoomIn.getAttribute("aria-disabled")).toBe("true");
+    await fireEvent.click(zoomIn);
+    expect(S.zoom).toBe(2);
+    expect(mockedInvoke).not.toHaveBeenCalled();
   });
 });

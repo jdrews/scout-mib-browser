@@ -69,6 +69,10 @@ const raw = $state({
   } | null,
   statusText: "Ready",
   nodeCount: 0,
+  // Whole-UI webview zoom factor (ui-zoom/01). Persisted to config.toml
+  // (`[ui] zoom`) by zoom.ts, not localStorage — the store field is the
+  // runtime mirror of the applied zoom.
+  zoom: 1,
   fallbackMibs: [] as string[],
   autocompleteResults: [] as MibSearchResult[],
   highlightedIndex: -1,

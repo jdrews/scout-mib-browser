@@ -265,6 +265,7 @@ impl AppConfig {
             "save_credentials".to_string(),
             toml::Value::Boolean(self.ui.save_credentials),
         );
+        ui_table.insert("zoom".to_string(), toml::Value::Float(self.ui.zoom));
         table.insert("ui".to_string(), toml::Value::Table(ui_table));
 
         toml::Value::Table(table)
@@ -422,6 +423,13 @@ pub struct UiConfig {
         skip_serializing_if = "is_default_bool_false"
     )]
     pub save_credentials: bool,
+
+    /// Whole-UI webview zoom factor (1.0 = 100 %). Restored on launch; the
+    /// frontend applies it via `Webview::set_zoom` (ui-zoom/01). Writes clamp
+    /// to 0.5–2.0 on 10 % steps; a hand-edited out-of-range value is clamped
+    /// by the frontend on load.
+    #[serde(default = "default_zoom", skip_serializing_if = "is_default_zoom")]
+    pub zoom: f64,
 }
 
 impl Default for UiConfig {
@@ -432,6 +440,7 @@ impl Default for UiConfig {
             splitter_horizontal: default_splitter_horizontal(),
             splitter_vertical: default_splitter_vertical(),
             save_credentials: default_false(),
+            zoom: default_zoom(),
         }
     }
 }
@@ -444,6 +453,7 @@ impl UiConfig {
             && (self.splitter_horizontal - 0.3).abs() < f64::EPSILON
             && (self.splitter_vertical - 0.5).abs() < f64::EPSILON
             && !self.save_credentials
+            && is_default_zoom(&self.zoom)
     }
 }
 
@@ -486,6 +496,36 @@ fn default_splitter_horizontal() -> f64 {
 
 fn default_splitter_vertical() -> f64 {
     0.5
+}
+
+/// Default UI zoom: 100 %.
+fn default_zoom() -> f64 {
+    1.0
+}
+
+/// Returns `true` when the zoom is at its default 100 %.
+fn is_default_zoom(v: &f64) -> bool {
+    (v - 1.0).abs() < f64::EPSILON
+}
+
+/// Lower bound of the zoom range (50 %).
+pub const ZOOM_MIN: f64 = 0.5;
+
+/// Upper bound of the zoom range (200 %).
+pub const ZOOM_MAX: f64 = 2.0;
+
+/// Zoom step (10 %), matching the frontend's keyboard/menu steps.
+pub const ZOOM_STEP: f64 = 0.1;
+
+/// Clamps a zoom factor into the supported range and snaps it to the 10 %
+/// step grid. The snap keeps floats on exact grid points: repeated `+`/`−`
+/// steps accumulate float drift (1.1 + 0.1 = 1.2000000000000002), and the
+/// config file should never fill with 1.7000000000000002. The cent rounding
+/// is the cleanup: `12 * 0.1` is `1.2000000000000002`, and `* 100 → round →
+/// / 100` lands on the exact grid double.
+pub fn clamp_zoom(v: f64) -> f64 {
+    let snapped = (v / ZOOM_STEP).round() * ZOOM_STEP;
+    ((snapped * 100.0).round() / 100.0).clamp(ZOOM_MIN, ZOOM_MAX)
 }
 
 /// Returns `true` when the port equals the default SNMP port.
@@ -566,6 +606,8 @@ fn with_defaults(
         .set_default("ui.splitter_vertical", 0.5_f64)
         .unwrap()
         .set_default("ui.save_credentials", false)
+        .unwrap()
+        .set_default("ui.zoom", 1.0_f64)
         .unwrap()
 }
 
@@ -939,6 +981,11 @@ pub fn config_write(
                         if !b {
                             scrub_credentials(&mut cfg);
                         }
+                    }
+                }
+                "zoom" => {
+                    if let Some(n) = value.as_f64() {
+                        cfg.ui.zoom = clamp_zoom(n);
                     }
                 }
                 _ => return Err(format!("unknown ui key: {}", key)),
@@ -1380,6 +1427,50 @@ mod tests {
         assert_eq!(reloaded.target.host, "new-host.example.com");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // ── UI zoom (ui-zoom/01) ─────────────────────────────────────────────────
+
+    #[test]
+    fn zoom_defaults_to_100_percent() {
+        let _serial = config_test_guard();
+        let cfg = AppConfig::default();
+        assert!((cfg.ui.zoom - 1.0).abs() < f64::EPSILON);
+        assert!(cfg.ui.is_default(), "default zoom keeps [ui] default");
+    }
+
+    #[test]
+    fn zoom_round_trips_through_toml() {
+        let _serial = config_test_guard();
+        let mut cfg = AppConfig::default();
+        cfg.ui.zoom = 1.3;
+
+        let toml_str = toml::to_string_pretty(&cfg.to_toml_value()).unwrap();
+        assert!(toml_str.contains("zoom = 1.3"));
+
+        let loaded: AppConfig = toml::from_str(&toml_str).unwrap();
+        assert!((loaded.ui.zoom - 1.3).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn zoom_absent_in_toml_deserializes_to_default() {
+        let _serial = config_test_guard();
+        // Config files written by older builds have no `zoom` key.
+        let toml_str = "[ui]\nsave_credentials = false\n";
+        let loaded: AppConfig = toml::from_str(toml_str).unwrap();
+        assert!((loaded.ui.zoom - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn clamp_zoom_bounds_and_snaps_to_steps() {
+        // Range: 50 %–200 %.
+        assert!((clamp_zoom(0.1) - 0.5).abs() < f64::EPSILON);
+        assert!((clamp_zoom(0.0) - 0.5).abs() < f64::EPSILON);
+        assert!((clamp_zoom(5.0) - 2.0).abs() < f64::EPSILON);
+        // Step snap: repeated steps must not accumulate float drift.
+        assert!((clamp_zoom(1.2000000000000002) - 1.2).abs() < f64::EPSILON);
+        assert!((clamp_zoom(1.14) - 1.1).abs() < f64::EPSILON);
+        assert!((clamp_zoom(1.0) - 1.0).abs() < f64::EPSILON);
     }
 
     // ── Credential hardening: permissions & atomic writes (launch-beta/04) ──

@@ -79,6 +79,8 @@ export interface AppConfig {
   target?: Omit<TargetConfig, "host" | "port"> & Partial<Pick<TargetConfig, "host" | "port">>;
   ui?: {
     save_credentials?: boolean;
+    /** Whole-UI webview zoom factor, 1.0 = 100 % (ui-zoom/01). */
+    zoom?: number;
   };
 }
 

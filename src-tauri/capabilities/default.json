@@ -5,6 +5,7 @@
   "permissions": [
     "core:default",
     "core:event:allow-listen",
+    "core:webview:allow-set-webview-zoom",
     "opener:default"
   ]
 }
