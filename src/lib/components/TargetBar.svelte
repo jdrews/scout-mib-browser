@@ -12,7 +12,10 @@
 
   let cfg = $derived(S.targetConfig);
 
-  let inputValue = $state("");
+  // Default to the tree root ("1"): switching to Walk/Get Next and clicking
+  // Go returns data immediately, no OID pick required first — the same
+  // convention desktop MIB browsers use.
+  let inputValue = $state("1");
   let treeOidTrigger = $derived(S.targetOidFromTree);
 
   $effect(() => {
