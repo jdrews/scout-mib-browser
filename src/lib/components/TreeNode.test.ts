@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { render } from "@testing-library/svelte";
+import { render, fireEvent } from "@testing-library/svelte";
 import { tick } from "svelte";
 import TreeNode from "./TreeNode.svelte";
 import { S } from "$lib/stores.svelte";
@@ -122,5 +122,53 @@ describe("middle truncation of overflowing names", () => {
     S.mibPanelWidth = 300;
     for (let i = 0; i < 12; i++) await tick();
     expect(span.textContent).toBe("sysDescr");
+  });
+});
+
+describe("TreeNode unresolved rows", () => {
+  afterEach(() => {
+    S.selectedNode = null;
+  });
+
+  const unselectable: Array<[string, TreeNodeType]> = [
+    ["a .unknown.* placeholder", node(".unknown.vendorObjects.2", "devTable")],
+    ["a .fallback.* placeholder", node(".fallback.mysteryObj", "mysteryObj")],
+    [
+      "an unresolved group",
+      { ...node("__unresolved__:VENDOR-MIB", "unresolved"), hasChildren: true },
+    ],
+    ["the other folder", { ...node("__other__", "other"), hasChildren: true }],
+  ];
+
+  it.each(unselectable)("renders %s badged, dimmed, and non-selectable", async (_label, n) => {
+    S.selectedNode = null;
+    const view = render(TreeNode, { props: { node: n } });
+    const row = view.container.querySelector("[data-tree-node]") as HTMLElement;
+
+    expect(row.querySelector(".badge.badge-ghost")?.textContent).toBe("unresolved");
+    expect(row.classList.contains("fallback-node")).toBe(true);
+    expect(row.classList.contains("cursor-pointer")).toBe(false);
+
+    // The dead end this removes: selecting a synthetic row put a
+    // non-queryable OID in the target bar ("Invalid OID").
+    await fireEvent.click(row);
+    await tick();
+    expect(S.selectedNode).toBeNull();
+  });
+
+  it("keeps a real node selectable and unbadged", async () => {
+    S.selectedNode = null;
+    // Read the store through a function: a direct reference is narrowed to
+    // `null` by the assignment above, and the click happens after it.
+    const selected = () => S.selectedNode;
+    const view = render(TreeNode, { props: { node: node("1.3.6.1.2.1.1.1", "sysDescr") } });
+    const row = view.container.querySelector("[data-tree-node]") as HTMLElement;
+
+    expect(row.querySelector(".badge")).toBeNull();
+    expect(row.classList.contains("cursor-pointer")).toBe(true);
+
+    await fireEvent.click(row);
+    await tick();
+    expect(selected()?.oid).toBe("1.3.6.1.2.1.1.1");
   });
 });

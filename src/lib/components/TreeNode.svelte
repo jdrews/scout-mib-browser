@@ -11,6 +11,17 @@
   let hasChildren = $derived(!!node.hasChildren);
   let isSelected = $derived(S.selectedNode?.oid === node.oid);
   let isFallbackNode = $derived(S.fallbackMibs.includes(node.mibName));
+  // Unresolved nodes: a placeholder OID (`.unknown.*`/`.fallback.*`) is not
+  // queryable, and a `__`-prefixed OID is a synthetic folder row (the
+  // `other` folder, an `unresolved` group). Both render dimmed with the
+  // "unresolved" badge and are non-selectable — selecting one only produced
+  // an `Invalid OID` dead end.
+  let isUnresolvedNode = $derived(
+    node.oid.startsWith("__") ||
+      node.oid.startsWith(".unknown.") ||
+      node.oid.startsWith(".fallback."),
+  );
+  let selectable = $derived(!isUnresolvedNode);
   let childrenList = $state<TreeNodeType[]>(node.children ?? []);
   let loaded = $state(!!node.children && node.children.length > 0);
   let loading = $state(false);
@@ -159,6 +170,7 @@
   }
 
   function selectNode() {
+    if (!selectable) return;
     S.selectedNode = node;
     S.targetOidFromTree = node.oid;
     S.treeFocusOid = node.oid;
@@ -184,6 +196,7 @@
 
   function showContextMenu(e: MouseEvent) {
     e.preventDefault();
+    if (!selectable) return;
     selectNode();
     S.contextMenuTarget = { kind: "node", node, x: e.clientX, y: e.clientY };
   }
@@ -252,9 +265,10 @@
     tabindex={tabIndex}
     aria-selected={isSelected}
     aria-expanded={hasChildren ? expanded : undefined}
-    class="tree-row flex items-center gap-1.5 px-2 py-1 text-sm cursor-pointer select-none whitespace-nowrap rounded hover:bg-base-300/60"
+    class="tree-row flex items-center gap-1.5 px-2 py-1 text-sm select-none whitespace-nowrap rounded hover:bg-base-300/60"
+    class:cursor-pointer={selectable}
     class:selected={isSelected}
-    class:fallback-node={isFallbackNode}
+    class:fallback-node={isFallbackNode || isUnresolvedNode}
     class:find-hit={S.treeFindOid === node.oid}
     onclick={onClick}
     onkeydown={onKeydown}
@@ -282,7 +296,7 @@
         {displayName}
       {/if}
     </span>
-    {#if isFallbackNode}
+    {#if isFallbackNode || isUnresolvedNode}
       <span class="badge badge-ghost badge-sm">unresolved</span>
     {/if}
     {#if loading}

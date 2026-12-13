@@ -328,9 +328,25 @@
                 <td class="text-xs text-base-content/60 font-mono max-w-100 overflow-hidden text-ellipsis whitespace-nowrap" title={m.filePath}>{m.filePath}</td>
                 <td class="text-right font-mono" data-testid="mib-node-count">{m.nodeCount.toLocaleString()}</td>
                 <td>
-                  {#if m.isFallback}
-                    <span class="badge badge-ghost badge-sm">fallback</span>
-                  {/if}
+                  <div class="flex gap-1 items-center">
+                    {#if m.isFallback}
+                      <span class="badge badge-ghost badge-sm">fallback</span>
+                    {/if}
+                    {#if m.encodingFallback}
+                      <span
+                        class="badge badge-ghost badge-sm"
+                        title={`Not valid UTF-8 — decoded as ${m.encodingFallback}`}
+                        >{m.encodingFallback}</span
+                      >
+                    {/if}
+                    {#if m.degraded}
+                      <span
+                        class="badge badge-warning badge-sm"
+                        title="Some references (imports, types, indexes) could not be resolved — see the System Log"
+                        >degraded</span
+                      >
+                    {/if}
+                  </div>
                 </td>
               </tr>
             {/each}

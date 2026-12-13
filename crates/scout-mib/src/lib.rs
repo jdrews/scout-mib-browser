@@ -6,8 +6,49 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use tracing::{error, info, warn};
 
+/// Reads a MIB file as text: a UTF-8 BOM is stripped, strict UTF-8 is tried
+/// first, then a windows-1252 decode (Latin-1 family vendor exports pass the
+/// text sniff and fail UTF-8 in both parsers). Returns the text plus the
+/// fallback encoding name when one was needed.
+///
+/// `annotate` logs the encoding fallback. The per-file pass owns the
+/// user-visible warning; the family pass re-reads every file and stays
+/// quiet, so a Latin-1 file is not logged twice per change.
+pub(crate) fn read_mib_text(
+    path: &Path,
+    annotate: bool,
+) -> Result<(String, Option<String>), String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("Cannot read {}: {}", path.display(), e))?;
+    // A BOM is valid UTF-8, so the strict path accepts it and hands the
+    // U+FEFF character to the parsers — and mib-rs's lexer rejects it, which
+    // would push a BOM-prefixed vendor export (a normal Windows export) onto
+    // the regex fallback with no annotation.
+    let bytes = bytes.strip_prefix("\u{FEFF}".as_bytes()).unwrap_or(&bytes);
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok((text.to_string(), None)),
+        Err(_) => {
+            let (decoded, _, _) = encoding_rs::WINDOWS_1252.decode(bytes);
+            if annotate {
+                warn!(
+                    "MIB file {} is not valid UTF-8 — decoded as windows-1252 (encoding fallback)",
+                    path.display()
+                );
+            }
+            Ok((decoded.into_owned(), Some("windows-1252".to_string())))
+        }
+    }
+}
+
+/// The OID form of a fallback placeholder (`.unknown.<parent>.<n>`,
+/// `.fallback.<name>`): an unresolvable node that must never render as a
+/// queryable tree row (see the Unresolved group in `build_tree`).
+fn is_placeholder_oid(oid: &str) -> bool {
+    oid.starts_with(".unknown.") || oid.starts_with(".fallback.")
+}
+
 pub use fallback::FallbackExtractor;
-pub use loader::MibRsLoader;
+pub use loader::{FamilyLoad, MibRsLoader, UnresolvedRef};
 
 static MODULE_NAME_RE: OnceLock<regex::Regex> = OnceLock::new();
 fn module_name_re() -> &'static regex::Regex {
@@ -291,6 +332,8 @@ pub struct LoadResult {
     pub primary_success: bool,
     /// MIB module name the file was loaded as (may be empty when undetermined).
     pub module_name: String,
+    /// Encoding used when the file was not valid UTF-8 (e.g. `"windows-1252"`).
+    pub encoding_fallback: Option<String>,
 }
 
 /// Single node in the hierarchical MIB tree for UI rendering.
@@ -336,6 +379,14 @@ pub struct LoadedMibInfo {
     pub node_count: usize,
     /// Whether the file was loaded via regex fallback.
     pub is_fallback: bool,
+    /// Encoding name when the file was decoded with an encoding fallback
+    /// (e.g. `"windows-1252"` for Latin-1 vendor exports).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding_fallback: Option<String>,
+    /// Module has references that stayed unresolved (missing sibling
+    /// module) — loaded degraded, gaps named in the System Log.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub degraded: bool,
 }
 
 /// File change-detection stamp: modification time plus size. A file whose
@@ -373,6 +424,10 @@ struct Derived {
     /// Indexed OIDs with non-numeric arcs. `resolve` matches these with
     /// string-prefix semantics (rare — vendor odds and ends).
     prefix_fallback: Vec<String>,
+    /// Placeholder (unresolved) OIDs bucketed by MIB name. The tree groups
+    /// them per MIB; bucketing here keeps that O(nodes) per build instead of
+    /// a full index scan per MIB.
+    unresolved_by_mib: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// Prefix trie over numeric OID arcs; terminal nodes carry the indexed OID.
@@ -441,6 +496,8 @@ struct FileEntry {
     module_name: String,
     /// Whether the file was loaded via regex fallback.
     is_fallback: bool,
+    /// Encoding name when the file needed an encoding fallback.
+    encoding_fallback: Option<String>,
     /// Nodes extracted from the file.
     nodes: Vec<MibNode>,
     /// Table metadata extracted from the file.
@@ -467,6 +524,9 @@ pub struct LoadPlan {
     /// Every file present on disk with its stamp — cache entries for
     /// vanished files are dropped on apply.
     present: BTreeMap<String, FileStamp>,
+    /// Fresh module family pass results, present only when the file set
+    /// changed (`None` keeps the resolver's cached family results).
+    family: Option<FamilyLoad>,
 }
 
 /// Unified MIB resolver that loads files from directories using mib-rs as the
@@ -482,6 +542,15 @@ pub struct Resolver {
     name_index: HashMap<String, String>,
     /// Names of MIB modules that were loaded via regex fallback.
     fallback_mibs: HashSet<String>,
+    /// MIB module name -> encoding name for modules read with an encoding
+    /// fallback (Latin-1 vendor exports).
+    encoding_fallbacks: HashMap<String, String>,
+    /// Names of modules with references that stayed unresolved after the
+    /// module family pass (missing sibling modules).
+    degraded_mibs: HashSet<String>,
+    /// Cached results of the last module family pass (see
+    /// [`Resolver::family_pass`]); recomputed whenever the file set changes.
+    family_cache: Option<FamilyLoad>,
     /// File path -> MIB module name mapping for tracking loaded files.
     loaded_files: BTreeMap<String, String>,
     /// Table OID -> table metadata (mib-rs results take precedence).
@@ -502,6 +571,9 @@ impl Clone for Resolver {
             oid_index: self.oid_index.clone(),
             name_index: self.name_index.clone(),
             fallback_mibs: self.fallback_mibs.clone(),
+            encoding_fallbacks: self.encoding_fallbacks.clone(),
+            degraded_mibs: self.degraded_mibs.clone(),
+            family_cache: self.family_cache.clone(),
             loaded_files: self.loaded_files.clone(),
             table_index: self.table_index.clone(),
             table_mibs: self.table_mibs.clone(),
@@ -619,10 +691,59 @@ impl Resolver {
             entries.insert(path_str.clone(), Self::parse_file(path, *stamp));
         }
 
+        let present: BTreeMap<String, FileStamp> =
+            present.into_iter().map(|(p, (_, s))| (p, s)).collect();
+
+        // The module family pass reads and parses every file, so it runs
+        // only when the file set changed — a new/changed file, or one that
+        // vanished (present no longer matching the cache stamps). Steady
+        // reloads reuse the resolver's cached family results (None).
+        let family = if stats.parsed > 0 || present != *stamps {
+            Some(Self::family_pass(&present))
+        } else {
+            None
+        };
+
         LoadPlan {
             stats,
             entries,
-            present: present.into_iter().map(|(p, (_, s))| (p, s)).collect(),
+            present,
+            family,
+        }
+    }
+
+    /// Loads every MIB module in scope as one mib-rs source set, so
+    /// cross-module `IMPORTS` between vendor MIBs resolve (launch-beta/18).
+    ///
+    /// Files are re-read from disk (a decode, not a parse — the family pass
+    /// runs only when the file set changed, and the mib-rs parse it performs
+    /// is the cost of the pass). Files that fail to decode, carry no module
+    /// header, or duplicate a module name are skipped: they keep their
+    /// per-file results.
+    fn family_pass(present: &BTreeMap<String, FileStamp>) -> FamilyLoad {
+        let mut sources: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for path_str in present.keys() {
+            let path = Path::new(path_str);
+            if !is_text_file(path) {
+                continue;
+            }
+            let Ok((text, _)) = read_mib_text(path, false) else {
+                continue;
+            };
+            let name = detect_module_name_original(&text);
+            if name.is_empty() || !seen.insert(name.clone()) {
+                continue;
+            }
+            sources.push((name, text.into_bytes()));
+        }
+
+        match MibRsLoader::new().load_family(&sources) {
+            Ok(family) => family,
+            Err(e) => {
+                warn!("MIB module family pass failed: {e}");
+                FamilyLoad::default()
+            }
         }
     }
 
@@ -694,9 +815,13 @@ impl Resolver {
             stats,
             entries,
             present,
+            family,
         } = plan;
         for (path, entry) in entries {
             self.file_cache.insert(path, entry);
+        }
+        if let Some(family) = family {
+            self.family_cache = Some(family);
         }
 
         // Drop cache entries for files that no longer exist.
@@ -719,6 +844,7 @@ impl Resolver {
                 stamp,
                 module_name: String::new(),
                 is_fallback: false,
+                encoding_fallback: None,
                 nodes: Vec::new(),
                 tables: Vec::new(),
             };
@@ -729,6 +855,7 @@ impl Resolver {
                 stamp,
                 module_name: result.module_name,
                 is_fallback: false,
+                encoding_fallback: result.encoding_fallback,
                 nodes: result.nodes,
                 tables: result.tables,
             },
@@ -755,6 +882,7 @@ impl Resolver {
                 stamp,
                 module_name: extractor.last_mib_name().to_string(),
                 is_fallback: true,
+                encoding_fallback: extractor.last_encoding_fallback(),
                 nodes,
                 tables,
             },
@@ -762,6 +890,7 @@ impl Resolver {
                 stamp,
                 module_name: String::new(),
                 is_fallback: false,
+                encoding_fallback: None,
                 nodes: Vec::new(),
                 tables: Vec::new(),
             },
@@ -771,6 +900,7 @@ impl Resolver {
                     stamp,
                     module_name: String::new(),
                     is_fallback: false,
+                    encoding_fallback: None,
                     nodes: Vec::new(),
                     tables: Vec::new(),
                 }
@@ -812,6 +942,19 @@ impl Resolver {
             );
             for node in &entry.nodes {
                 merged_oid.insert(node.oid.clone(), node.clone());
+            }
+        }
+
+        // The module family pass takes precedence over per-file loads: its
+        // OIDs resolve across module boundaries, where a per-file load
+        // cannot see its sibling modules (launch-beta/18). Family tables are
+        // added last, so they win the table_index merge.
+        if let Some(family) = &self.family_cache {
+            for (module, (nodes, tables)) in &family.results {
+                for node in nodes {
+                    merged_oid.insert(node.oid.clone(), node.clone());
+                }
+                primary_tables.extend(tables.iter().cloned().map(|t| (module.clone(), t)));
             }
         }
 
@@ -861,12 +1004,29 @@ impl Resolver {
             fallback_mibs.insert(entry.module_name.clone());
         }
 
+        let encoding_fallbacks: HashMap<String, String> = self
+            .file_cache
+            .values()
+            .filter(|e| !e.module_name.is_empty())
+            .filter_map(|e| {
+                e.encoding_fallback
+                    .clone()
+                    .map(|enc| (e.module_name.clone(), enc))
+            })
+            .collect();
+
         self.oid_index = merged_oid;
         self.name_index = merged_name;
         self.loaded_files = file_mib_map;
         self.table_index = table_index;
         self.table_mibs = table_mibs;
         self.fallback_mibs = fallback_mibs;
+        self.encoding_fallbacks = encoding_fallbacks;
+        self.degraded_mibs = self
+            .family_cache
+            .as_ref()
+            .map(|family| family.unresolved.iter().map(|u| u.module.clone()).collect())
+            .unwrap_or_default();
         self.invalidate_derived();
     }
 
@@ -920,6 +1080,16 @@ impl Resolver {
             match arcs {
                 Some(arcs) if !arcs.is_empty() => d.trie.insert(oid, &arcs),
                 _ => d.prefix_fallback.push(oid.clone()),
+            }
+
+            // Unresolved placeholders bucketed by MIB (one pass; see
+            // `Derived::unresolved_by_mib`).
+            if is_placeholder_oid(oid) {
+                let mib = &self.oid_index[oid].mib_name;
+                d.unresolved_by_mib
+                    .entry(mib.clone())
+                    .or_default()
+                    .push(oid.clone());
             }
         }
 
@@ -1002,6 +1172,8 @@ impl Resolver {
                 file_path: file_path.clone(),
                 node_count: *mib_node_counts.get(mib_name).unwrap_or(&0),
                 is_fallback: self.fallback_mibs.contains(mib_name),
+                encoding_fallback: self.encoding_fallbacks.get(mib_name).cloned(),
+                degraded: self.degraded_mibs.contains(mib_name),
             });
         }
 
@@ -1014,6 +1186,8 @@ impl Resolver {
                     file_path: format!("<{}>", mib_name),
                     node_count: *count,
                     is_fallback: self.fallback_mibs.contains(mib_name),
+                    encoding_fallback: self.encoding_fallbacks.get(mib_name).cloned(),
+                    degraded: self.degraded_mibs.contains(mib_name),
                 });
             }
         }
@@ -1111,6 +1285,7 @@ impl Resolver {
         if let Some(direct) = derived.children.get("") {
             let nodes: Vec<&MibNode> = direct
                 .iter()
+                .filter(|oid| !is_placeholder_oid(oid))
                 .filter_map(|oid| self.oid_index.get(oid))
                 .collect();
             roots.extend(self.sort_nodes(&nodes));
@@ -1119,9 +1294,34 @@ impl Resolver {
             derived
                 .orphan_roots
                 .iter()
+                .filter(|oid| !is_placeholder_oid(oid))
                 .filter_map(|oid| self.oid_index.get(oid)),
         );
         roots
+    }
+
+    /// Unresolved nodes: the fallback placeholder nodes of one MIB, as
+    /// shallow rows sorted by name. Rendered under the per-MIB "Unresolved"
+    /// group — never as queryable rows.
+    fn unresolved_group(&self, mib_name: &str) -> Vec<TreeNode> {
+        let derived = self.derived();
+        let mut nodes: Vec<&MibNode> = derived
+            .unresolved_by_mib
+            .get(mib_name)
+            .into_iter()
+            .flatten()
+            .filter_map(|oid| self.oid_index.get(oid))
+            .collect();
+        nodes.sort_by(|a, b| a.name.cmp(&b.name));
+        nodes
+            .iter()
+            .map(|n| self.build_tree_node_shallow(n, false))
+            .collect()
+    }
+
+    /// MIB names that carry unresolved placeholder nodes, sorted.
+    fn mibs_with_unresolved(&self) -> Vec<String> {
+        self.derived().unresolved_by_mib.keys().cloned().collect()
     }
 
     /// Builds a hierarchical tree of all loaded MIB nodes (shallow — no children).
@@ -1172,6 +1372,25 @@ impl Resolver {
                 access: None,
                 has_children: true,
                 children: leaves,
+            });
+        }
+
+        // Unresolved nodes: placeholder OIDs are never queryable rows, so
+        // they group under one "Unresolved" node per MIB, at the bottom.
+        for mib in self.mibs_with_unresolved() {
+            let children = self.unresolved_group(&mib);
+            if children.is_empty() {
+                continue;
+            }
+            subtrees.push(TreeNode {
+                oid: format!("__unresolved__:{}", mib),
+                name: "unresolved".to_string(),
+                syntax_type: None,
+                mib_name: mib,
+                is_table: false,
+                access: None,
+                has_children: true,
+                children,
             });
         }
 
@@ -1354,6 +1573,10 @@ impl Resolver {
             }
             leaves.sort_by(|a, b| a.name.cmp(&b.name));
             return leaves;
+        }
+
+        if let Some(mib) = parent_oid.strip_prefix("__unresolved__:") {
+            return self.unresolved_group(mib);
         }
 
         let mut result: Vec<TreeNode> = Vec::new();
@@ -1680,6 +1903,337 @@ END
         let dirs = vec![dir_a.display().to_string()];
         let files = vec![dir_b.join("B-MIB").display().to_string()];
         (dirs, files, tmp)
+    }
+
+    #[test]
+    fn resolver_load_resolves_cross_module_imports() {
+        // Vendor family on disk: VENDOR-B-MIB imports the vendor root from
+        // VENDOR-A-MIB. The module family pass must index B's objects under
+        // their full numeric OIDs (the per-file pass drops them).
+        let tmp = std::env::temp_dir().join(format!("scout_family_load_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("VENDOR-A-MIB"),
+            r#"VENDOR-A-MIB DEFINITIONS ::= BEGIN
+IMPORTS
+    MODULE-IDENTITY, enterprises
+        FROM SNMPv2-SMI;
+
+vendorA MODULE-IDENTITY
+    LAST-UPDATED "202601010000Z"
+    ORGANIZATION "Vendor"
+    CONTACT-INFO "v@v.com"
+    DESCRIPTION "Vendor A root."
+    ::= { enterprises 99993 }
+
+vendorAObjects OBJECT IDENTIFIER ::= { vendorA 1 }
+END
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("VENDOR-B-MIB"),
+            r#"VENDOR-B-MIB DEFINITIONS ::= BEGIN
+IMPORTS
+    MODULE-IDENTITY, OBJECT-TYPE, Integer32
+        FROM SNMPv2-SMI
+    vendorAObjects
+        FROM VENDOR-A-MIB;
+
+vendorB MODULE-IDENTITY
+    LAST-UPDATED "202601010000Z"
+    ORGANIZATION "Vendor"
+    CONTACT-INFO "v@v.com"
+    DESCRIPTION "Vendor B root."
+    ::= { vendorAObjects 1 }
+
+vendorBThing OBJECT-TYPE
+    SYNTAX Integer32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Object under a cross-module parent."
+    ::= { vendorB 1 }
+END
+"#,
+        )
+        .unwrap();
+
+        let mut resolver = Resolver::default();
+        resolver.load(&[tmp.display().to_string()], &[]);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let node = resolver.resolve("1.3.6.1.4.1.99993.1.1.1");
+        assert!(
+            node.is_some(),
+            "the cross-module object must be indexed under its full OID"
+        );
+        assert_eq!(node.unwrap().name, "vendorBThing");
+
+        let b = resolver
+            .loaded_mibs()
+            .into_iter()
+            .find(|m| m.mib_name == "VENDOR-B-MIB")
+            .expect("VENDOR-B-MIB tracked");
+        assert!(!b.degraded, "a family-resolved module is not degraded");
+    }
+
+    #[test]
+    fn family_pass_survives_duplicate_module_names() {
+        // Spec risk: duplicate module names across files (they already exist
+        // in the curated set). The family pass must not crash, and exactly
+        // one file's text must win — deterministically, so the merged index
+        // cannot flip between rebuilds.
+        let tmp = std::env::temp_dir().join(format!("scout_family_dup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("A-DUP-MIB"),
+            r#"DUP-MIB DEFINITIONS ::= BEGIN
+IMPORTS
+    MODULE-IDENTITY, OBJECT-TYPE, Integer32, enterprises
+        FROM SNMPv2-SMI;
+
+dupRoot MODULE-IDENTITY
+    LAST-UPDATED "202601010000Z"
+    ORGANIZATION "Vendor"
+    CONTACT-INFO "v@v.com"
+    DESCRIPTION "Duplicate-named root, A file."
+    ::= { enterprises 99989 }
+
+dupObjA OBJECT-TYPE
+    SYNTAX Integer32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Only in the A file."
+    ::= { dupRoot 1 }
+END
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("B-DUP-MIB"),
+            r#"DUP-MIB DEFINITIONS ::= BEGIN
+IMPORTS
+    MODULE-IDENTITY, OBJECT-TYPE, Integer32, enterprises
+        FROM SNMPv2-SMI;
+
+dupRoot MODULE-IDENTITY
+    LAST-UPDATED "202601010000Z"
+    ORGANIZATION "Vendor"
+    CONTACT-INFO "v@v.com"
+    DESCRIPTION "Duplicate-named root, B file."
+    ::= { enterprises 99988 }
+
+dupObjB OBJECT-TYPE
+    SYNTAX Integer32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Only in the B file."
+    ::= { dupRoot 1 }
+END
+"#,
+        )
+        .unwrap();
+
+        let mut resolver = Resolver::default();
+        resolver.load(&[tmp.display().to_string()], &[]);
+
+        // One text per module name, path order: the A file wins the family
+        // pass, so its object is indexed under the A arc.
+        assert_eq!(
+            resolver
+                .resolve("1.3.6.1.4.1.99989.1")
+                .map(|n| n.name.as_str()),
+            Some("dupObjA"),
+            "the path-first file must win the duplicate module name"
+        );
+        assert_eq!(
+            resolver
+                .loaded_mibs()
+                .iter()
+                .filter(|m| m.mib_name == "DUP-MIB")
+                .count(),
+            2,
+            "both files stay tracked: Manage MIBs lists files, and both \
+             declare the same module name"
+        );
+
+        // Stability: a second load (unchanged files, cached family results)
+        // resolves the same way.
+        resolver.load(&[tmp.display().to_string()], &[]);
+        assert_eq!(
+            resolver
+                .resolve("1.3.6.1.4.1.99989.1")
+                .map(|n| n.name.as_str()),
+            Some("dupObjA"),
+            "the winner must not flip between loads"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolver_load_marks_missing_sibling_degraded() {
+        // A module importing from a module nobody loaded: it loads degraded,
+        // the gap is named in the System Log, and Manage MIBs can badge it.
+        let tmp =
+            std::env::temp_dir().join(format!("scout_family_degraded_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("VENDOR-C-MIB"),
+            r#"VENDOR-C-MIB DEFINITIONS ::= BEGIN
+IMPORTS
+    MODULE-IDENTITY, OBJECT-TYPE, Integer32
+        FROM SNMPv2-SMI
+    missingRoot
+        FROM MISSING-MIB;
+
+vendorC MODULE-IDENTITY
+    LAST-UPDATED "202601010000Z"
+    ORGANIZATION "Vendor"
+    CONTACT-INFO "v@v.com"
+    DESCRIPTION "Vendor C root."
+    ::= { enterprises 99992 }
+
+vendorCThing OBJECT-TYPE
+    SYNTAX Integer32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Object with a clean parent."
+    ::= { vendorC 1 }
+END
+"#,
+        )
+        .unwrap();
+
+        let mut resolver = Resolver::default();
+        resolver.load(&[tmp.display().to_string()], &[]);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let c = resolver
+            .loaded_mibs()
+            .into_iter()
+            .find(|m| m.mib_name == "VENDOR-C-MIB")
+            .expect("VENDOR-C-MIB tracked");
+        assert!(c.degraded, "missing sibling must mark the module degraded");
+        // Degraded, not dropped: the resolvable object is indexed.
+        assert!(resolver
+            .resolve("1.3.6.1.4.1.99992.1")
+            .is_some_and(|n| n.name == "vendorCThing"));
+    }
+
+    #[test]
+    fn fallback_vendor_chain_yields_clean_queryable_tree() {
+        // Ticket 17 acceptance, end to end: a vendor MIB the parser rejects
+        // (regex fallback) whose nesting is vendorMib -> vendorObjects ->
+        // devTable must load with real, queryable OIDs — no placeholder
+        // rows in the tree, queryable table columns.
+        let tmp = std::env::temp_dir().join(format!("scout_fallback_tree_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("VENDOR-F-MIB"),
+            r#"123
+VENDOR-F-MIB DEFINITIONS ::= BEGIN
+IMPORTS
+    OBJECT-TYPE, enterprises FROM SNMPv2-SMI;
+
+vendorMib MODULE-IDENTITY
+    ::= { enterprises 99991 }
+
+vendorObjects OBJECT IDENTIFIER ::= { vendorMib 1 }
+
+devTable OBJECT-TYPE
+    SYNTAX SEQUENCE OF DevEntry
+    MAX-ACCESS not-accessible
+    STATUS current
+    DESCRIPTION "A device table."
+    ::= { vendorObjects 2 }
+
+DevEntry ::= SEQUENCE {
+    devIndex INTEGER,
+    devName DisplayString
+}
+
+devEntry OBJECT-TYPE
+    SYNTAX DevEntry
+    MAX-ACCESS not-accessible
+    STATUS current
+    DESCRIPTION "A device row."
+    INDEX { devIndex }
+    ::= { devTable 1 }
+
+devIndex OBJECT-TYPE
+    SYNTAX INTEGER
+    MAX-ACCESS not-accessible
+    STATUS current
+    DESCRIPTION "Row index."
+    ::= { devEntry 1 }
+
+devName OBJECT-TYPE
+    SYNTAX DisplayString (SIZE (0..32))
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Device name."
+    ::= { devEntry 2 }
+
+END
+"#,
+        )
+        .unwrap();
+
+        let mut resolver = Resolver::default();
+        resolver.load(&[tmp.display().to_string()], &[]);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // The full chain resolves through the file-local parent links.
+        let table = resolver
+            .resolve("1.3.6.1.4.1.99991.1.2")
+            .expect("devTable under its full chain");
+        assert_eq!(table.name, "devTable");
+        let column = resolver
+            .resolve("1.3.6.1.4.1.99991.1.2.1.2")
+            .expect("devName column is queryable");
+        assert_eq!(column.name, "devName");
+
+        // The tree carries the MIB as a real subtree, and no placeholder
+        // rows leak anywhere — the vendor chain fully resolved. The empty
+        // folder run (vendorMib -> vendorObjects) collapses into one row.
+        let tree = resolver.build_tree();
+        assert_eq!(
+            tree.iter()
+                .map(|n| (n.oid.as_str(), n.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("1.3.6.1.4.1.99991.1", "vendorMib.vendorObjects")],
+            "the vendor MIB must render as one collapsed subtree row, and \
+             nothing else (no placeholder rows, no other folder)"
+        );
+        let kids = resolver.get_children("1.3.6.1.4.1.99991.1");
+        assert!(
+            kids.iter()
+                .any(|c| c.oid == "1.3.6.1.4.1.99991.1.2" && c.name == "devTable"),
+            "devTable must render under the collapsed run: {:?}",
+            kids.iter().map(|c| (&c.oid, &c.name)).collect::<Vec<_>>()
+        );
+        for row in &tree {
+            assert!(
+                !row.oid.starts_with(".unknown.") && !row.oid.starts_with(".fallback."),
+                "placeholder row at the tree top level: {}",
+                row.oid
+            );
+        }
+        assert!(
+            !tree.iter().any(|n| n.oid.starts_with("__unresolved__:")),
+            "a fully resolved fallback MIB must not get an unresolved group"
+        );
+        // This load contains only this MIB, so nothing belongs in the
+        // root-leaf folder at all (asserting on its children would be
+        // vacuously true when the folder is absent).
+        assert!(
+            !tree.iter().any(|n| n.oid == "__other__"),
+            "a fully resolved MIB must leave the other folder empty"
+        );
     }
 
     #[test]
@@ -2288,6 +2842,99 @@ END
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].name, "loneLeaf");
         assert_eq!(children[0].oid, "2");
+    }
+
+    #[test]
+    fn build_tree_groups_unresolved_nodes_per_mib() {
+        let mut resolver = Resolver::default();
+        insert(
+            &mut resolver,
+            "1.3.6.1.2.1.1",
+            "system",
+            SyntaxType::ObjectIdentifier,
+        );
+        insert_named(
+            &mut resolver,
+            ".unknown.vendorObjects.2",
+            "devTable",
+            SyntaxType::Table,
+            "VENDOR-A-MIB",
+        );
+        insert_named(
+            &mut resolver,
+            ".fallback.mysteryObj",
+            "mysteryObj",
+            SyntaxType::OctetString,
+            "VENDOR-A-MIB",
+        );
+        insert_named(
+            &mut resolver,
+            ".unknown.otherParent.7",
+            "oddObj",
+            SyntaxType::Integer32,
+            "VENDOR-B-MIB",
+        );
+
+        let tree = resolver.build_tree();
+
+        // Placeholder OIDs never render as queryable rows: not at the top
+        // level, not inside "other".
+        assert!(
+            !tree
+                .iter()
+                .any(|n| n.oid.starts_with(".unknown.") || n.oid.starts_with(".fallback.")),
+            "placeholder OIDs at the tree top level"
+        );
+        if let Some(other) = tree.iter().find(|n| n.oid == "__other__") {
+            assert!(
+                other
+                    .children
+                    .iter()
+                    .all(|c| !c.oid.starts_with(".unknown.") && !c.oid.starts_with(".fallback.")),
+                "placeholder OIDs leaked into the other folder"
+            );
+        }
+
+        // One Unresolved group per MIB, carrying the placeholder names.
+        let groups: Vec<&TreeNode> = tree
+            .iter()
+            .filter(|n| n.oid.starts_with("__unresolved__:"))
+            .collect();
+        assert_eq!(groups.len(), 2);
+        let group_a = groups
+            .iter()
+            .find(|g| g.mib_name == "VENDOR-A-MIB")
+            .expect("VENDOR-A-MIB group");
+        assert_eq!(group_a.name, "unresolved");
+        let names: Vec<&str> = group_a.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["devTable", "mysteryObj"]);
+        let group_b = groups
+            .iter()
+            .find(|g| g.mib_name == "VENDOR-B-MIB")
+            .expect("VENDOR-B-MIB group");
+        assert_eq!(group_b.children.len(), 1);
+    }
+
+    #[test]
+    fn get_children_serves_unresolved_group() {
+        let mut resolver = Resolver::default();
+        insert_named(
+            &mut resolver,
+            ".unknown.vendorObjects.2",
+            "devTable",
+            SyntaxType::Table,
+            "VENDOR-A-MIB",
+        );
+        insert_named(
+            &mut resolver,
+            ".fallback.mysteryObj",
+            "mysteryObj",
+            SyntaxType::OctetString,
+            "VENDOR-A-MIB",
+        );
+        let children = resolver.get_children("__unresolved__:VENDOR-A-MIB");
+        let names: Vec<&str> = children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["devTable", "mysteryObj"]);
     }
 
     #[test]

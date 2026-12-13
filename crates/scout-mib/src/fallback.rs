@@ -27,6 +27,11 @@ fn index_clause_re() -> &'static regex::Regex {
 struct ObjectTypeBlock {
     name: String,
     body: String,
+    /// Byte range `[header start, terminating `::=` start)` in the source
+    /// content. Used to attribute `::= { parent N }` matches to the block
+    /// that contains them.
+    start: usize,
+    end: usize,
 }
 
 static OID_ASSIGNMENT_RE: OnceLock<regex::Regex> = OnceLock::new();
@@ -99,6 +104,161 @@ fn oid_from_assignment_re() -> &'static regex::Regex {
     })
 }
 
+/// Well-known SMI root names and their numeric OIDs.
+const KNOWN_ROOTS: &[(&str, &str)] = &[
+    ("iso", "1"),
+    ("ccitt", "2"),
+    ("joint-iso-ccitt", "0"),
+    ("org", "3"),
+    ("dod", "6"),
+    ("internet", "1.3.6.1"),
+    ("directory", "1.3.6.1.1"),
+    ("mgmt", "1.3.6.1.2"),
+    ("mib-2", "1.3.6.1.2.1"),
+    ("experimental", "1.3.6.1.3"),
+    ("private", "1.3.6.1.4"),
+    ("enterprises", "1.3.6.1.4.1"),
+];
+
+/// File-local OID assignment symbol table.
+///
+/// Collects every `name ::= { parent N }` assignment in the file and
+/// resolves each name by walking its parent chain to a known SMI root —
+/// the standard vendor pattern (`vendorMib ::= { enterprises X }` →
+/// `vendorObjects ::= { vendorMib 1 }` → `devTable ::= { vendorObjects 2 }`)
+/// resolves to a numeric OID, not a placeholder at every hop. Chains that
+/// cycle or hit an unknown parent stay unresolved; callers then emit the
+/// `.unknown.<parent>.<suffix>` placeholder, which is what marks a node as
+/// Unresolved downstream.
+struct FileSymbols {
+    /// Fully resolved names → numeric OID (no leading dot).
+    resolved: std::collections::HashMap<String, String>,
+}
+
+impl FileSymbols {
+    fn from_content(content: &str, blocks: &[ObjectTypeBlock]) -> Self {
+        let mut assignments = std::collections::HashMap::new();
+        // Ranges of blocks that terminate with their own `::=`. Inside such a
+        // block the word preceding `::=` is a clause value (`STATUS current`),
+        // not a name: capturing it would poison the table (first-wins, so a
+        // junk `current` entry can shadow a real assignment of that name).
+        // Blocks with no `::=` of their own are excluded, so a plain
+        // assignment they run into is still captured by the loose pass.
+        let owned: Vec<(usize, usize)> = blocks
+            .iter()
+            .filter(|b| {
+                content
+                    .get(b.end..)
+                    .is_some_and(|rest| rest.trim_start().starts_with("::="))
+            })
+            .map(|b| (b.start, b.end))
+            .collect();
+        for caps in oid_assignment_re().captures_iter(content) {
+            let offset = caps.get(0).map(|m| m.start()).unwrap_or(usize::MAX);
+            if owned
+                .iter()
+                .any(|(start, end)| offset >= *start && offset < *end)
+            {
+                continue;
+            }
+            let name = caps[1].to_string();
+            let parent = caps[2].to_string();
+            let suffix = caps[3].to_string();
+            assignments.entry(name).or_insert((parent, suffix));
+        }
+        // An OBJECT-TYPE block's `::= { parent N }` has no adjacent name
+        // (the name is the block header) — attribute it to the block name,
+        // overriding any looser capture.
+        for block in blocks {
+            if let Some((parent, suffix)) = FallbackExtractor::extract_oid_parts(&block.body) {
+                assignments.insert(block.name.clone(), (parent, suffix));
+            }
+        }
+        let resolved = assignments
+            .keys()
+            .filter_map(|name| {
+                Self::resolve_chain(name, &assignments).map(|oid| (name.clone(), oid))
+            })
+            .collect();
+        Self { resolved }
+    }
+
+    /// Numeric OID of a known root name, if `parent` is one.
+    fn root_oid(parent: &str) -> Option<&'static str> {
+        let parent = parent.to_lowercase();
+        KNOWN_ROOTS
+            .iter()
+            .find(|(name, _)| *name == parent)
+            .map(|(_, oid)| *oid)
+    }
+
+    /// Walk `name`'s parent chain to a known root. Cycles and unknown
+    /// parents yield `None`.
+    fn resolve_chain(
+        name: &str,
+        assignments: &std::collections::HashMap<String, (String, String)>,
+    ) -> Option<String> {
+        let mut suffixes: Vec<&str> = Vec::new();
+        let mut current = name.to_string();
+        let mut seen = std::collections::HashSet::from([name.to_string()]);
+        loop {
+            let (parent, suffix) = Self::find(assignments, &current)?;
+            suffixes.push(suffix);
+            if let Some(root) = Self::root_oid(parent) {
+                let mut oid = root.to_string();
+                for s in suffixes.iter().rev() {
+                    oid.push('.');
+                    oid.push_str(s);
+                }
+                return Some(oid);
+            }
+            if !seen.insert(parent.clone()) {
+                return None; // cycle — unresolvable, never hang
+            }
+            current = parent.clone();
+        }
+    }
+
+    /// Assignment for `name`: exact, then case-insensitive. Vendor MIBs are
+    /// inconsistent about casing, and [`Self::lookup`] is case-insensitive
+    /// too — a chain that broke mid-walk on `devTable ::= { VendorObjects 2 }`
+    /// would yield a placeholder the direct lookup could have resolved.
+    fn find<'a>(
+        assignments: &'a std::collections::HashMap<String, (String, String)>,
+        name: &str,
+    ) -> Option<&'a (String, String)> {
+        assignments.get(name).or_else(|| {
+            assignments
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v)
+        })
+    }
+
+    /// Resolved OID for `name` (exact, then case-insensitive).
+    fn lookup(&self, name: &str) -> Option<&str> {
+        if let Some(oid) = self.resolved.get(name) {
+            return Some(oid);
+        }
+        self.resolved
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Resolve a `::= { parent suffix }` assignment: known root, then a
+    /// file-local chain, then the `.unknown.<parent>.<suffix>` placeholder.
+    fn oid_for_assignment(&self, parent: &str, suffix: &str) -> String {
+        if let Some(root) = Self::root_oid(parent) {
+            return format!("{}.{}", root, suffix);
+        }
+        if let Some(oid) = self.lookup(parent) {
+            return format!("{}.{}", oid, suffix);
+        }
+        format!(".unknown.{}.{}", parent, suffix)
+    }
+}
+
 /// Regex-based fallback extractor for MIB files that mib-rs cannot parse.
 ///
 /// Pulls OBJECT-TYPE blocks, name/SYNTAX mappings, and explicit numeric OID
@@ -108,6 +268,8 @@ fn oid_from_assignment_re() -> &'static regex::Regex {
 pub struct FallbackExtractor {
     /// Name of the last successfully parsed MIB module.
     last_mib_name: String,
+    /// Encoding name when the last file needed an encoding fallback.
+    last_encoding_fallback: Option<String>,
 }
 
 impl FallbackExtractor {
@@ -120,13 +282,19 @@ impl FallbackExtractor {
         &self.last_mib_name
     }
 
+    /// Encoding name when the last file was not valid UTF-8 and decoded
+    /// with an encoding fallback (e.g. `"windows-1252"`).
+    pub fn last_encoding_fallback(&self) -> Option<String> {
+        self.last_encoding_fallback.clone()
+    }
+
     /// Extracts MIB nodes and table metadata from a file using regex-based parsing.
     pub fn extract_from_file(
         &mut self,
         path: &Path,
     ) -> Result<(Vec<MibNode>, Vec<TableInfo>), String> {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| format!("Cannot read {}: {}", path.display(), e))?;
+        let (raw, encoding) = super::read_mib_text(path, true)?;
+        self.last_encoding_fallback = encoding;
         // Strip comment lines so regexes don't match keywords inside `--` comments.
         let content = Self::strip_comments(&raw);
 
@@ -146,8 +314,11 @@ impl FallbackExtractor {
 
         // Strategy 1: Extract OBJECT-TYPE blocks with regex.
         let blocks = Self::parse_object_type_blocks(&content);
-        let tables = Self::detect_tables(&blocks);
-        let mut nodes = Self::nodes_from_blocks(&blocks, &mib_name, &tables);
+        // File-local symbol table: every `name ::= { parent N }` assignment
+        // (block-own assignments included), chains resolved to known roots.
+        let symbols = FileSymbols::from_content(&content, &blocks);
+        let tables = Self::detect_tables(&blocks, &symbols);
+        let mut nodes = Self::nodes_from_blocks(&blocks, &mib_name, &tables, &symbols);
 
         // Strategy 2: Extract explicit OID assignments (e.g., `name ::= { parent num }`).
         nodes.extend(Self::extract_oid_assignments(&content, &mib_name));
@@ -179,19 +350,30 @@ impl FallbackExtractor {
             };
             // The header match includes its trailing newline, so the body
             // starts right at the end of the match.
-            let body_start = match caps.get(0) {
-                Some(m) => m.end(),
+            let header = match caps.get(0) {
+                Some(m) => m,
                 None => continue,
             };
-            let body_end = matches
+            let body_start = header.end();
+            let text_end = matches
                 .get(i + 1)
                 .and_then(|c| c.get(0))
                 .map(|m| m.start())
                 .unwrap_or(content.len());
+            // The block's own `::= { parent N }` terminates it: the body
+            // keeps that assignment (its OID lives there), but attribution
+            // ends at the `::=` — a plain OID assignment written after the
+            // block is the assignment's own, not the block's.
+            let terminating = oid_from_assignment_re()
+                .find(&content[body_start..text_end])
+                .map(|m| (body_start + m.start(), body_start + m.end()));
+            let (range_end, body_end) = terminating.unwrap_or((text_end, text_end));
 
             blocks.push(ObjectTypeBlock {
                 name,
                 body: content[body_start..body_end].to_string(),
+                start: header.start(),
+                end: range_end,
             });
         }
 
@@ -202,10 +384,11 @@ impl FallbackExtractor {
     ///
     /// An OBJECT-TYPE with `SYNTAX SEQUENCE OF X` whose corresponding entry
     /// (an OBJECT-TYPE with `SYNTAX X`) carries an `INDEX { … }` clause marks
-    /// a table. Only index *names* are recorded — the fallback has no type
-    /// resolution, so every component is encoded as [`IndexEncoding::Variable`]
-    /// and instance decoding degrades to the raw suffix (tolerance path).
-    fn detect_tables(blocks: &[ObjectTypeBlock]) -> Vec<TableInfo> {
+    /// a table. Column OIDs resolve through the file symbol table. Index
+    /// *names* are recorded — the fallback has no type resolution, so every
+    /// component is encoded as [`IndexEncoding::Variable`] and instance
+    /// decoding degrades to the raw suffix (tolerance path).
+    fn detect_tables(blocks: &[ObjectTypeBlock], symbols: &FileSymbols) -> Vec<TableInfo> {
         let mut tables = Vec::new();
 
         for block in blocks {
@@ -235,12 +418,28 @@ impl FallbackExtractor {
                 continue;
             };
 
+            // Columns are the blocks whose assignment hangs off the row
+            // entry (`colObj ::= { entryName N }`), resolved through the
+            // symbol table and sorted by column number.
+            let mut columns: Vec<(u32, String)> = blocks
+                .iter()
+                .filter_map(|b| {
+                    let (parent, suffix) = Self::extract_oid_parts(&b.body)?;
+                    if !parent.eq_ignore_ascii_case(&entry.name) {
+                        return None;
+                    }
+                    let number = suffix.parse::<u32>().ok()?;
+                    Some((number, symbols.oid_for_assignment(&parent, &suffix)))
+                })
+                .collect();
+            columns.sort_by_key(|(number, _)| *number);
+
             tables.push(TableInfo {
-                table_oid: Self::block_oid(block),
+                table_oid: Self::block_oid(block, symbols),
                 name: block.name.clone(),
-                row_entry_oids: vec![Self::block_oid(entry)],
+                row_entry_oids: vec![Self::block_oid(entry, symbols)],
                 index_columns: Self::parse_index_clause(&index_clause),
-                column_oids: Vec::new(),
+                column_oids: columns.into_iter().map(|(_, oid)| oid).collect(),
             });
         }
 
@@ -272,13 +471,13 @@ impl FallbackExtractor {
             .collect()
     }
 
-    /// The OID for a block: its `::= { parent num }` assignment, or a
-    /// `.fallback.<name>` placeholder when absent (keeps nodes and table
-    /// metadata consistent).
-    fn block_oid(block: &ObjectTypeBlock) -> String {
-        match Self::extract_oid_from_assignment(&block.body) {
-            oid if !oid.is_empty() => oid,
-            _ => format!(".fallback.{}", block.name),
+    /// The OID for a block: its `::= { parent num }` assignment resolved
+    /// through the file symbol table, or a `.fallback.<name>` placeholder
+    /// when absent (keeps nodes and table metadata consistent).
+    fn block_oid(block: &ObjectTypeBlock, symbols: &FileSymbols) -> String {
+        match Self::extract_oid_parts(&block.body) {
+            Some((parent, suffix)) => symbols.oid_for_assignment(&parent, &suffix),
+            None => format!(".fallback.{}", block.name),
         }
     }
 
@@ -302,6 +501,7 @@ impl FallbackExtractor {
         blocks: &[ObjectTypeBlock],
         mib_name: &str,
         tables: &[TableInfo],
+        symbols: &FileSymbols,
     ) -> Vec<MibNode> {
         let mut nodes = Vec::new();
 
@@ -314,9 +514,9 @@ impl FallbackExtractor {
             };
             // No explicit OID — use a placeholder. The node can still be
             // useful for reverse_lookup by name.
-            let oid = match Self::extract_oid_from_assignment(&block.body) {
-                oid if !oid.is_empty() => oid,
-                _ => format!(".fallback.{}", block.name),
+            let oid = match Self::extract_oid_parts(&block.body) {
+                Some((parent, suffix)) => symbols.oid_for_assignment(&parent, &suffix),
+                None => format!(".fallback.{}", block.name),
             };
 
             // Clause text lives before the `::=` assignment; scanning only
@@ -398,8 +598,9 @@ impl FallbackExtractor {
     #[cfg(test)]
     fn extract_object_types(content: &str, mib_name: &str) -> Vec<MibNode> {
         let blocks = Self::parse_object_type_blocks(content);
-        let tables = Self::detect_tables(&blocks);
-        Self::nodes_from_blocks(&blocks, mib_name, &tables)
+        let symbols = FileSymbols::from_content(content, &blocks);
+        let tables = Self::detect_tables(&blocks, &symbols);
+        Self::nodes_from_blocks(&blocks, mib_name, &tables, &symbols)
     }
 
     /// Detects the MIB module name from file content.
@@ -407,35 +608,69 @@ impl FallbackExtractor {
         super::detect_module_name(content)
     }
 
-    /// Removes MIB comment lines (`--` through end of line). Without this,
-    /// a comment mentioning e.g. "OBJECT-TYPE" produces a garbage node.
+    /// Removes MIB comments (`--` through end of line, full-line and
+    /// trailing), outside quoted strings. Without this, a comment
+    /// mentioning e.g. "OBJECT-TYPE" produces a garbage node, and
+    /// `SYNTAX INTEGER -- STATUS: …` leaks a STATUS clause. Removed text is
+    /// padded with spaces so byte offsets are preserved.
     fn strip_comments(content: &str) -> String {
-        content
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("--"))
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut out = String::with_capacity(content.len());
+        // Quote state is tracked across lines: MIB strings may span lines.
+        let mut in_string = false;
+        for (i, line) in content.lines().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            let bytes = line.as_bytes();
+            let mut j = 0;
+            let mut cut = line.len();
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'"' => in_string = !in_string,
+                    b'-' if !in_string && bytes.get(j + 1) == Some(&b'-') => {
+                        cut = j;
+                        break;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            out.push_str(&line[..cut]);
+            for _ in cut..line.len() {
+                out.push(' ');
+            }
+        }
+        out
     }
 
     /// Extracts explicit OID assignments like `name ::= { parent num }`.
     fn extract_oid_assignments(content: &str, mib_name: &str) -> Vec<MibNode> {
+        let blocks = Self::parse_object_type_blocks(content);
+        let symbols = FileSymbols::from_content(content, &blocks);
         let mut nodes = Vec::new();
 
         for captures in oid_assignment_re().captures_iter(content) {
+            let m = match captures.get(0) {
+                Some(m) => m,
+                None => continue,
+            };
             let name = captures.get(1).map(|m| m.as_str().to_string()).unwrap();
             let parent = captures.get(2).map(|m| m.as_str().to_string()).unwrap();
             let suffix = captures.get(3).map(|m| m.as_str().to_string()).unwrap();
 
-            // Skip if this looks like an OBJECT-TYPE (already handled above).
-            let preceding = Self::text_before(content, &name);
-            if preceding.to_lowercase().contains("object-type")
-                || preceding.to_lowercase().contains("notification-type")
+            // Assignments inside an OBJECT-TYPE block belong to that block
+            // (the block pass already emitted them). Judging by the block's
+            // own byte range — not a text window before the first mention of
+            // the name — keeps repeated names in their real context.
+            if blocks
+                .iter()
+                .any(|b| m.start() >= b.start && m.start() < b.end)
             {
                 continue;
             }
 
-            // Resolve parent OID if it's a known root.
-            let oid = Self::resolve_oid_assignment(&parent, &suffix);
+            // Resolve the parent: known root, file-local chain, placeholder.
+            let oid = symbols.oid_for_assignment(&parent, &suffix);
 
             nodes.push(MibNode {
                 oid,
@@ -485,59 +720,22 @@ impl FallbackExtractor {
         }
     }
 
-    /// Extracts the OID from a `::= { parent num }` assignment clause.
-    fn extract_oid_from_assignment(body: &str) -> String {
-        if let Some(captures) = oid_from_assignment_re().captures(body) {
-            let parent = captures.get(1).map(|m| m.as_str().to_string()).unwrap();
-            let suffix = captures.get(2).map(|m| m.as_str().to_string()).unwrap();
-            return Self::resolve_oid_assignment(&parent, &suffix);
-        }
-        String::new()
+    /// The `(parent, suffix)` of a `::= { parent num }` assignment clause.
+    fn extract_oid_parts(body: &str) -> Option<(String, String)> {
+        let captures = oid_from_assignment_re().captures(body)?;
+        Some((captures[1].to_string(), captures[2].to_string()))
     }
 
-    /// Resolves a parent name + numeric suffix to a dotted-decimal OID.
+    /// Resolves a parent name + numeric suffix to a dotted-decimal OID,
+    /// known roots only (no file-local chain — see [`FileSymbols`]).
+    #[cfg(test)]
     fn resolve_oid_assignment(parent: &str, suffix: &str) -> String {
-        // Known well-known OID roots.
-        let known_roots: std::collections::HashMap<&str, &str> = [
-            ("iso", "1"),
-            ("ccitt", "2"),
-            ("joint-iso-ccitt", "0"),
-            ("org", "3"),
-            ("dod", "6"),
-            ("internet", "1.3.6.1"),
-            ("directory", "1.3.6.1.1"),
-            ("mgmt", "1.3.6.1.2"),
-            ("mib-2", "1.3.6.1.2.1"),
-            ("experimental", "1.3.6.1.3"),
-            ("private", "1.3.6.1.4"),
-            ("enterprises", "1.3.6.1.4.1"),
-        ]
-        .into_iter()
-        .collect();
-
-        let parent_lower = parent.to_lowercase();
-
-        if let Some(root_oid) = known_roots.get(parent_lower.as_str()) {
-            format!("{}.{}", root_oid, suffix)
-        } else {
-            // Unknown parent — use the parent name as a placeholder prefix.
-            format!(".unknown.{}.{}", parent, suffix)
-        }
-    }
-
-    /// Gets the text preceding a given token (for context analysis).
-    fn text_before(content: &str, token: &str) -> String {
-        if let Some(pos) = content.find(token) {
-            // `find` returns a byte offset; the 200-byte window start can land
-            // mid-character, which panics on slice. Walk back to a char
-            // boundary (at most 3 bytes).
-            let mut start = pos.saturating_sub(200);
-            while !content.is_char_boundary(start) {
-                start += 1;
+        match FileSymbols::root_oid(parent) {
+            Some(root) => format!("{}.{}", root, suffix),
+            None => {
+                // Unknown parent — use the parent name as a placeholder prefix.
+                format!(".unknown.{}.{}", parent, suffix)
             }
-            content[start..pos].to_lowercase()
-        } else {
-            String::new()
         }
     }
 }
@@ -664,9 +862,16 @@ END
         assert!(info.index_columns[1].implied);
         assert_eq!(info.index_columns[1].encoding, IndexEncoding::Variable);
 
-        // Fallback has no type resolution: column list stays empty so the
-        // resolver falls back to its leaf heuristic.
-        assert!(info.column_oids.is_empty());
+        // Columns resolve through the file symbol table:
+        // `devIndex/devMac/devName ::= { devEntry N }`.
+        assert_eq!(
+            info.column_oids,
+            vec![
+                "1.3.6.1.4.1.99997.1.2.1.1",
+                "1.3.6.1.4.1.99997.1.2.1.2",
+                "1.3.6.1.4.1.99997.1.2.1.3",
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -697,6 +902,272 @@ END
             subtree.syntax_type,
             super::super::SyntaxType::ObjectIdentifier
         );
+    }
+
+    #[test]
+    fn oid_assignment_chain_resolves_to_known_root() {
+        // The standard vendor nesting: a chain of file-local parents must
+        // resolve through to the enterprises root, not yield `.unknown.*`
+        // placeholders at every hop.
+        let content = r#"VENDOR-CHAIN-MIB DEFINITIONS ::= BEGIN
+IMPORTS enterprises FROM SNMPv2-SMI;
+
+vendorMib      OBJECT IDENTIFIER ::= { enterprises 123456 }
+vendorObjects                   ::= { vendorMib 1 }
+devTable                        ::= { vendorObjects 2 }
+
+END
+"#;
+        let nodes = FallbackExtractor::extract_oid_assignments(content, "VENDOR-CHAIN-MIB");
+        let oid_of = |name: &str| {
+            nodes
+                .iter()
+                .find(|n| n.name == name)
+                .map(|n| n.oid.as_str())
+        };
+        assert_eq!(oid_of("vendorMib"), Some("1.3.6.1.4.1.123456"));
+        assert_eq!(oid_of("vendorObjects"), Some("1.3.6.1.4.1.123456.1"));
+        assert_eq!(oid_of("devTable"), Some("1.3.6.1.4.1.123456.1.2"));
+    }
+
+    #[test]
+    fn chain_walk_matches_parent_name_case_insensitively() {
+        // Vendor MIBs are not consistent about casing. The direct lookup is
+        // case-insensitive, so a chain that broke mid-walk on the case of a
+        // parent name would yield a placeholder the lookup could resolve.
+        let text = r#"CASE-MIB DEFINITIONS ::= BEGIN
+IMPORTS OBJECT-TYPE, Integer32, enterprises FROM SNMPv2-SMI;
+
+vendorMib MODULE-IDENTITY
+    ::= { enterprises 99996 }
+
+VendorObjects OBJECT IDENTIFIER ::= { vendorMib 1 }
+
+devTable OBJECT-TYPE
+    SYNTAX Integer32
+    ACCESS read-only
+    STATUS mandatory
+    DESCRIPTION "Parent name written in a different case."
+    ::= { vendorobjects 2 }
+
+END
+"#;
+        let dir = std::env::temp_dir().join(format!("scout_fallback_case_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("CASE-MIB.txt");
+        std::fs::write(&path, text).unwrap();
+        let mut extractor = FallbackExtractor::new();
+        let (nodes, _tables) = extractor.extract_from_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let table = nodes
+            .iter()
+            .find(|n| n.name == "devTable")
+            .expect("devTable is extracted");
+        assert_eq!(
+            table.oid, "1.3.6.1.4.1.99996.1.2",
+            "the chain must resolve through `VendorObjects` despite the case \
+             difference (a placeholder means the walk broke mid-chain)"
+        );
+    }
+
+    #[test]
+    fn clause_words_do_not_shadow_real_names() {
+        // A block's own `::=` is preceded by a clause value (`STATUS
+        // mandatory`), and the loose capture pass took that word as the
+        // assigning name. First-wins then shadowed a real OID node with the
+        // same name, so objects under it resolved to the block's parent.
+        let text = r#"CLAUSE-MIB DEFINITIONS ::= BEGIN
+IMPORTS OBJECT-TYPE, Integer32, enterprises FROM SNMPv2-SMI;
+
+junkBlock OBJECT-TYPE
+    SYNTAX Integer32
+    ACCESS read-only
+    STATUS mandatory
+    DESCRIPTION "Its own assignment is preceded by `STATUS mandatory`."
+    ::= { enterprises 99990 }
+
+mandatory OBJECT IDENTIFIER ::= { enterprises 99998 }
+
+usesIt OBJECT-TYPE
+    SYNTAX Integer32
+    ACCESS read-only
+    STATUS mandatory
+    DESCRIPTION "Parent is the real `mandatory` node."
+    ::= { mandatory 5 }
+
+END
+"#;
+        let dir =
+            std::env::temp_dir().join(format!("scout_fallback_clause_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("CLAUSE-MIB.txt");
+        std::fs::write(&path, text).unwrap();
+        let mut extractor = FallbackExtractor::new();
+        let (nodes, _tables) = extractor.extract_from_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let node = nodes
+            .iter()
+            .find(|n| n.name == "usesIt")
+            .expect("usesIt is extracted");
+        assert_eq!(
+            node.oid, "1.3.6.1.4.1.99998.5",
+            "usesIt must resolve through the real `mandatory` node, not the \
+             clause word captured from junkBlock (99990)"
+        );
+    }
+
+    #[test]
+    fn latin1_file_extracts_with_encoding_fallback() {
+        // The fallback reader must survive Latin-1 bytes too (the loader
+        // fails first, so the fallback is the last chance for these files).
+        let text = r#"LATIN1-FB-MIB DEFINITIONS ::= BEGIN
+IMPORTS OBJECT-TYPE, Integer32, enterprises FROM SNMPv2-SMI;
+
+fbThing OBJECT-TYPE
+    SYNTAX Integer32
+    ACCESS read-only
+    STATUS mandatory
+    DESCRIPTION "Accented: café"
+    ::= { enterprises 99994 }
+
+END
+"#;
+        let bytes: Vec<u8> = text.chars().map(|c| c as u8).collect();
+        assert!(std::str::from_utf8(&bytes).is_err());
+
+        let dir =
+            std::env::temp_dir().join(format!("scout_fallback_latin1_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("LATIN1-FB-MIB.txt");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut extractor = FallbackExtractor::new();
+        let (nodes, _tables) = extractor
+            .extract_from_file(&path)
+            .expect("Latin-1 file must extract via encoding fallback");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(nodes.iter().any(|n| n.name == "fbThing"));
+        assert_eq!(
+            extractor.last_encoding_fallback().as_deref(),
+            Some("windows-1252")
+        );
+    }
+
+    #[test]
+    fn fallback_table_gets_queryable_column_oids() {
+        // SMIv1 vendor family: enterprises nesting above the table. The
+        // table, row entry, and column OIDs must all resolve through the
+        // chain so Get Table works on fallback-loaded MIBs.
+        let content = r#"VENDOR-TAB-MIB DEFINITIONS ::= BEGIN
+IMPORTS OBJECT-TYPE, enterprises, Integer32 FROM SNMPv2-SMI;
+
+vendorMib      OBJECT IDENTIFIER ::= { enterprises 123456 }
+vendorObjects                   ::= { vendorMib 1 }
+
+devTable OBJECT-TYPE
+    SYNTAX  SEQUENCE OF DevEntry
+    ACCESS  not-accessible
+    STATUS  mandatory
+    ::= { vendorObjects 2 }
+
+devEntry OBJECT-TYPE
+    SYNTAX  DevEntry
+    ACCESS  not-accessible
+    STATUS  mandatory
+    INDEX   { devIndex }
+    ::= { devTable 1 }
+
+DevEntry ::= SEQUENCE {
+    devIndex  Integer32,
+    devDescr  OCTET STRING
+}
+
+devIndex OBJECT-TYPE
+    SYNTAX  Integer32
+    ACCESS  read-only
+    STATUS  mandatory
+    ::= { devEntry 1 }
+
+devDescr OBJECT-TYPE
+    SYNTAX  OCTET STRING
+    ACCESS  read-write
+    STATUS  mandatory
+    ::= { devEntry 2 }
+
+END
+"#;
+        let dir =
+            std::env::temp_dir().join(format!("scout_fallback_cols_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("VENDOR-TAB-MIB.txt");
+        std::fs::write(&path, content).unwrap();
+
+        let mut extractor = FallbackExtractor::new();
+        let (_nodes, tables) = extractor.extract_from_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(tables.len(), 1);
+        let table = &tables[0];
+        assert_eq!(table.table_oid, "1.3.6.1.4.1.123456.1.2");
+        assert_eq!(table.row_entry_oids, vec!["1.3.6.1.4.1.123456.1.2.1"]);
+        assert_eq!(
+            table.column_oids,
+            vec!["1.3.6.1.4.1.123456.1.2.1.1", "1.3.6.1.4.1.123456.1.2.1.2",],
+            "columns must resolve through the entry chain"
+        );
+    }
+
+    #[test]
+    fn assignment_after_a_name_mention_keeps_its_context() {
+        // `devTable` is mentioned in an OBJECT-TYPE description above its
+        // real assignment. The skip heuristic must judge the assignment's
+        // own context, not the text before the first mention.
+        let content = r#"CTX-MIB DEFINITIONS ::= BEGIN
+IMPORTS OBJECT-TYPE, mgmt FROM SNMPv2-SMI;
+
+firstObject OBJECT-TYPE
+    SYNTAX Integer32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "See devTable for the device inventory."
+    ::= { mgmt 1 }
+
+devTable OBJECT IDENTIFIER ::= { mgmt 2 }
+
+END
+"#;
+        let nodes = FallbackExtractor::extract_oid_assignments(content, "CTX-MIB");
+        assert!(
+            nodes.iter().any(|n| n.name == "devTable"),
+            "the real assignment must not be skipped because the name was \
+             mentioned in an OBJECT-TYPE description"
+        );
+    }
+
+    #[test]
+    fn oid_assignment_cycle_yields_placeholders() {
+        // A cyclic parent chain must terminate in placeholders, never hang.
+        let content = r#"CYCLE-MIB DEFINITIONS ::= BEGIN
+alpha ::= { beta 1 }
+beta  ::= { alpha 2 }
+END
+"#;
+        let nodes = FallbackExtractor::extract_oid_assignments(content, "CYCLE-MIB");
+        assert_eq!(nodes.len(), 2);
+        for n in &nodes {
+            assert!(
+                n.oid.starts_with(".unknown."),
+                "cycle must yield a placeholder, got {}",
+                n.oid
+            );
+        }
     }
 
     #[test]
@@ -883,8 +1354,56 @@ END
 
     #[test]
     fn strip_comments_removes_dash_lines() {
-        let stripped = FallbackExtractor::strip_comments("-- a\nkeep -- inline\n  -- b\n");
-        assert_eq!(stripped, "keep -- inline");
+        // Full-line and trailing `--` comments are removed (offsets
+        // preserved by padding), outside quoted strings.
+        let content = "-- a\nkeep -- inline\n  -- b\n";
+        let stripped = FallbackExtractor::strip_comments(content);
+        assert_eq!(stripped.trim(), "keep");
+        assert!(!stripped.contains('-'), "the comments must be gone");
+
+        // The padding is the whole offset-preservation guarantee: every
+        // offset a later regex computes against the stripped text must still
+        // address the same byte of the original. Assert it structurally, not
+        // through trim() (which hides the padding).
+        assert_eq!(
+            stripped.lines().count(),
+            content.lines().count(),
+            "line count is preserved"
+        );
+        for (original, cut) in content.lines().zip(stripped.lines()) {
+            assert_eq!(
+                original.len(),
+                cut.len(),
+                "line {original:?} must keep its byte length"
+            );
+        }
+        assert_eq!(&content[5..9], "keep");
+        assert_eq!(&stripped[5..9], "keep", "byte offsets stay aligned");
+    }
+
+    #[test]
+    fn trailing_comments_do_not_leak_into_clauses() {
+        // `SYNTAX INTEGER -- STATUS obsolete …` must not yield a STATUS
+        // clause from the comment.
+        let content = r#"TC-MIB DEFINITIONS ::= BEGIN
+IMPORTS OBJECT-TYPE, Integer32 FROM SNMPv2-SMI;
+
+thing OBJECT-TYPE
+    SYNTAX INTEGER -- STATUS obsolete in v2 firmware
+    MAX-ACCESS read-only
+    ::= { mgmt 1 }
+
+END
+"#;
+        let stripped = FallbackExtractor::strip_comments(content);
+        let nodes = FallbackExtractor::extract_object_types(&stripped, "TC-MIB");
+        let node = nodes.iter().find(|n| n.name == "thing").expect("thing");
+        assert_eq!(
+            node.status.as_deref(),
+            None,
+            "STATUS in a trailing comment must not leak into the clause"
+        );
+        assert_eq!(node.access.as_deref(), Some("read-only"));
     }
 
     #[test]

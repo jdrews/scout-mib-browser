@@ -26,6 +26,12 @@ export interface LoadedMib {
   filePath: string;
   nodeCount: number;
   isFallback: boolean;
+  /** Set when the file was not valid UTF-8 and decoded with a fallback
+   *  encoding (e.g. "windows-1252"). */
+  encodingFallback?: string;
+  /** Set when imports could not be resolved (missing sibling module);
+   *  the module loaded with named gaps — see the System Log. */
+  degraded?: boolean;
 }
 
 /** Status response from MIB loading operations. The files* stats are only

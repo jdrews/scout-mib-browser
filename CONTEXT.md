@@ -73,3 +73,19 @@ _Avoid_: Hex dialog, byte inspector, hex editor
 **Execution**:
 Triggering an Operation against a Target via the Go button. Takes the current Selection and Operation to produce a Result Set.
 _Avoid_: Run, fire, query (too generic)
+
+**Module Family**:
+The set of MIB modules present in the current load scope (configured directories plus explicit files), loaded together as one source set so cross-module `IMPORTS` can resolve. Runs when the file set changes; its results take precedence over the per-file loads.
+_Avoid_: MIB set, bundle
+
+**Unresolved node**:
+A fallback-extracted node whose OID chain never reaches a known root. Grouped under one per-MIB "unresolved" tree node: visible and name-searchable, never queryable.
+_Avoid_: placeholder (reserved for the internal `.unknown.…`/`.fallback.…` OID form), orphan
+
+**Degraded module**:
+A module mib-rs parsed with references that stayed unresolved across the whole Module Family (import, type, OID, index). Usable, with its gaps named in the System Log and badged in Manage MIBs.
+_Avoid_: broken, partial
+
+**Encoding fallback**:
+Decoding a MIB file that is not valid UTF-8 as windows-1252, lossily, with the encoding recorded on the loaded module. A UTF-8 BOM is stripped, not treated as an Encoding fallback.
+_Avoid_: transcode, re-encode
