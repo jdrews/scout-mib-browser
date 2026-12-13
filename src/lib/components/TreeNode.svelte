@@ -12,13 +12,14 @@
   let isSelected = $derived(S.selectedNode?.oid === node.oid);
   let isFallbackNode = $derived(S.fallbackMibs.includes(node.mibName));
   // Unresolved nodes: a placeholder OID (`.unknown.*`/`.fallback.*`) is not
-  // queryable, and the `__unresolved__:<MIB>` group is a synthetic header.
-  // Both render dimmed with the "unresolved" badge and are non-selectable —
-  // selecting one only produced an `Invalid OID` dead end.
+  // queryable, and a `__`-prefixed OID is a synthetic folder row (the
+  // `other` folder, an `unresolved` group). Both render dimmed with the
+  // "unresolved" badge and are non-selectable — selecting one only produced
+  // an `Invalid OID` dead end.
   let isUnresolvedNode = $derived(
-    node.oid.startsWith(".unknown.") ||
-      node.oid.startsWith(".fallback.") ||
-      node.oid.startsWith("__unresolved__:"),
+    node.oid.startsWith("__") ||
+      node.oid.startsWith(".unknown.") ||
+      node.oid.startsWith(".fallback."),
   );
   let selectable = $derived(!isUnresolvedNode);
   let childrenList = $state<TreeNodeType[]>(node.children ?? []);

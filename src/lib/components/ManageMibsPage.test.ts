@@ -186,3 +186,57 @@ describe("ManageMibsPage main landmark (launch-beta/13)", () => {
     expect(page.tagName).toBe("MAIN");
   });
 });
+
+describe("ManageMibsPage load-quality badges", () => {
+  const annotated: LoadedMib[] = [
+    { mibName: "VENDOR-A-MIB", filePath: "/mibs/VENDOR-A-MIB", nodeCount: 5, isFallback: false },
+    { mibName: "VENDOR-B-MIB", filePath: "/mibs/VENDOR-B-MIB", nodeCount: 5, isFallback: true },
+    {
+      mibName: "VENDOR-C-MIB",
+      filePath: "/mibs/VENDOR-C-MIB",
+      nodeCount: 5,
+      isFallback: false,
+      encodingFallback: "windows-1252",
+    },
+    {
+      mibName: "VENDOR-D-MIB",
+      filePath: "/mibs/VENDOR-D-MIB",
+      nodeCount: 5,
+      isFallback: false,
+      degraded: true,
+    },
+  ];
+
+  beforeEach(() => {
+    mockedInvoke.mockReset();
+    mockedInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "mib_loaded_list") return Promise.resolve(annotated);
+      if (cmd === "mib_oid_name_map") return Promise.resolve([]);
+      if (cmd === "mib_tree") return Promise.resolve([]);
+      return Promise.resolve(undefined);
+    });
+    S.manageMibsOpen = true;
+    S.statusText = "Ready";
+  });
+
+  afterEach(() => {
+    cleanup();
+    S.manageMibsOpen = false;
+    S.statusText = "Ready";
+  });
+
+  it("badges fallback, encoding and degraded modules — and only those", async () => {
+    render(ManageMibsPage);
+    await waitFor(() => expect(screen.getByTestId("mibs-table")).toBeTruthy());
+
+    const rows = screen.getAllByTestId("mib-row");
+    const badges = rows.map((row) =>
+      Array.from(row.querySelectorAll(".badge")).map((b) => b.textContent),
+    );
+    expect(badges).toEqual([[], ["fallback"], ["windows-1252"], ["degraded"]]);
+
+    // Degrade loudly: the badge says where the named gaps are written down.
+    const degraded = rows[3].querySelector(".badge") as HTMLElement;
+    expect(degraded.getAttribute("title")).toContain("System Log");
+  });
+});

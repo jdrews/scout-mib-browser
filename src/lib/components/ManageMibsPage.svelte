@@ -342,7 +342,7 @@
                     {#if m.degraded}
                       <span
                         class="badge badge-warning badge-sm"
-                        title="Some imports could not be resolved (missing sibling module) — see the System Log"
+                        title="Some references (imports, types, indexes) could not be resolved — see the System Log"
                         >degraded</span
                       >
                     {/if}
