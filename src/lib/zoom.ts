@@ -47,15 +47,18 @@ function inTauri(): boolean {
 }
 
 /** Scales the whole webview. Best-effort: a failed set_zoom must never break
- *  the app, so the promise is swallowed and the logical zoom state stands. */
+ *  the app, so the promise is swallowed and the logical zoom state stands —
+ *  but the rejection is logged, because a missing capability (zoom controls
+ *  that visibly do nothing) must be findable in devtools, not silent. */
 export async function applyWebviewZoom(zoom: number): Promise<void> {
   if (!inTauri()) return;
   try {
     const { getCurrentWebview } = await import("@tauri-apps/api/webview");
     await getCurrentWebview().setZoom(zoom);
-  } catch {
+  } catch (err) {
     // WebKitGTK can refuse a zoom on some platforms; the UI keeps working at
     // the last applied scale.
+    console.warn("webview setZoom failed:", err);
   }
 }
 
