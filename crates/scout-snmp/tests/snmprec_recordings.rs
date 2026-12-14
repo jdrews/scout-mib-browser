@@ -136,13 +136,11 @@ impl Responder {
         let collector = Arc::new(Collector::default());
         let target = Target::v2c("127.0.0.1", port, community);
         let sender = collector.clone();
-        let join = rt.block_on(async move {
+        rt.block_on(async {
             let engine = SnmpEngine::new();
             let handle = tokio::runtime::Handle::current();
-            engine.bulk_walk_streaming(&handle, &target, "1", sender, None)
-        });
-        rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(60), join)
+            let walk = engine.bulk_walk_streaming(&handle, &target, "1", sender, None);
+            tokio::time::timeout(Duration::from_secs(60), walk)
                 .await
                 .expect("walk timed out")
                 .expect("walk task panicked");
