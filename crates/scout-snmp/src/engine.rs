@@ -831,6 +831,23 @@ impl SnmpEngine {
                     let mut received_varbinds = false;
                     for (o, v) in pdu.varbinds {
                         if is_walk_termination_value(&v) {
+                            // GetBulk padding is not end-of-MIB: an agent
+                            // that cannot fill max-repetitions varbinds
+                            // (response-size limits, out of repetitions)
+                            // pads the tail of the response with
+                            // EndOfMibView (RFC 3416 4.2.3) while more data
+                            // follows. Only a first-varbind EndOfMibView —
+                            // and GetNext, which answers one varbind per
+                            // response — means nothing exists beyond
+                            // current_oid; consume the data varbinds seen so
+                            // far and resume from the last one.
+                            if matches!(mode, WalkMode::GetBulk) && received_varbinds {
+                                info!(
+                                    "{} EndOfMibView padding mid-response, resuming from {}",
+                                    op_name, current_oid
+                                );
+                                break;
+                            }
                             info!("{} terminated: {:?}", op_name, v);
                             return Ok(rs);
                         }

@@ -254,6 +254,50 @@ fn engine_bulk_walk_streams_bindings() {
 }
 
 #[test]
+fn engine_bulk_walk_resumes_after_end_of_mib_padding() {
+    // An agent that caps response size answers GetBulk with fewer data
+    // varbinds than max-repetitions and pads the response tail with
+    // EndOfMibView (RFC 3416 4.2.3) *while more data remains*. The walk
+    // must consume the data varbinds and resume from the last one —
+    // terminating at the padding silently truncates the subtree.
+    let rt = app_runtime();
+    let (server, target) = start_server();
+
+    let base = "1.3.6.1.4.1.99999.1.1";
+    for i in 1..=10 {
+        server.set_value(&format!("{}.{}", base, i), MockSnmpServer::ber_integer(i));
+    }
+    server.set_bulk_padding(4);
+
+    let sender = Arc::new(TestSender::default());
+    let sender_for_task = sender.clone();
+    rt.block_on(rt.spawn(async move {
+        let engine = SnmpEngine::new();
+        let handle = tokio::runtime::Handle::current();
+        let join = engine.bulk_walk_streaming(&handle, &target, base, sender_for_task, None);
+        tokio::time::timeout(Duration::from_secs(10), join)
+            .await
+            .expect("bulk walk timed out")
+            .expect("bulk walk task panicked");
+    }))
+    .expect("test task panicked");
+
+    let bindings = sender.bindings.lock().unwrap().clone();
+    let oids: Vec<&str> = bindings.iter().map(|b| b.oid.as_str()).collect();
+    let expected: Vec<String> = (1..=10).map(|i| format!("{}.{}", base, i)).collect();
+    assert_eq!(oids, expected, "walk truncated at EndOfMibView padding");
+
+    let complete = sender.complete.lock().unwrap().clone();
+    let rs = complete.expect("complete result was not sent");
+    assert!(!rs.partial, "padded walk must complete clean, not partial");
+    assert!(
+        rs.warnings.is_empty(),
+        "padded walk must not warn: {:?}",
+        rs.warnings
+    );
+}
+
+#[test]
 fn engine_walk_nosuchname_end_is_not_a_warning() {
     // Some agents (e.g. certain Cisco IOS devices) signal end-of-walk with a
     // noSuchName PDU error rather than an endOfMibView value. A walk that
