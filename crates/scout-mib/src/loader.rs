@@ -158,19 +158,26 @@ impl MibRsLoader {
             return Ok(FamilyLoad::default());
         }
 
-        let names: Vec<String> = sources.iter().map(|(name, _)| name.clone()).collect();
         let source =
             mib_rs::source::memory_modules(sources.iter().map(|(n, b)| (n.clone(), b.clone())));
 
+        // No `.modules()` request: requesting every name makes mib-rs fail
+        // the WHOLE load with `MissingModules` when any single source fails
+        // to parse (a truncated vendor export, a detected name that is not
+        // the parsed one). One bad file then poisons the batch — every
+        // cross-module IMPORTS in the directory set loses resolution and
+        // dozens of modules load with zero nodes. Loading all modules
+        // instead, the parsed set is whatever mib-rs could produce, and the
+        // per-name lookup below already tolerates absences.
         let result = mib_rs::Loader::new()
             .source(source)
-            .modules(names.clone())
             .resolver_strictness(mib_rs::ResolverStrictness::Permissive)
             .diagnostic_config(mib_rs::DiagnosticConfig::silent())
             .load();
 
         match result {
             Ok(mib) => {
+                let names: Vec<String> = sources.iter().map(|(name, _)| name.clone()).collect();
                 let mut results = std::collections::BTreeMap::new();
                 for name in &names {
                     if mib.module(name).is_some() {
@@ -1570,5 +1577,58 @@ END
         assert_eq!(state.enums[0].label, "unknown");
         assert_eq!(state.enums[0].value, 0);
         assert_eq!(state.enums.last().unwrap().label, "error");
+    }
+
+    #[test]
+    fn family_load_survives_unparsable_sibling() {
+        // One broken source must not poison the family pass. Requesting
+        // every module name makes mib-rs fail the whole load with
+        // `MissingModules` when a single source fails to parse — one
+        // truncated vendor export then strips every other module in the
+        // batch of its cross-module resolution (the Observium corpus, 8 of
+        // 10 batches). The family pass must return results for the modules
+        // that did parse.
+        let good = r#"GOOD-MIB DEFINITIONS ::= BEGIN
+IMPORTS
+    MODULE-IDENTITY, OBJECT-TYPE, Integer32, enterprises
+        FROM SNMPv2-SMI;
+
+goodMib MODULE-IDENTITY
+    LAST-UPDATED "202601010000Z"
+    ORGANIZATION "Test"
+    CONTACT-INFO "t@t.com"
+    DESCRIPTION "Good module."
+    ::= { enterprises 99994 }
+
+goodThing OBJECT-TYPE
+    SYNTAX Integer32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "A good object."
+    ::= { goodMib 1 }
+END
+"#;
+        // No closing END, no valid macro structure: mib-rs produces no
+        // module for this source.
+        let broken = "BROKEN-SIBLING-MIB DEFINITIONS ::= BEGIN\n\
+                      goodThing OBJECT-TYPE SYNTAX\n";
+        let load = MibRsLoader::new()
+            .load_family(&[
+                ("GOOD-MIB".to_string(), good.as_bytes().to_vec()),
+                ("BROKEN-SIBLING-MIB".to_string(), broken.as_bytes().to_vec()),
+            ])
+            .expect("one unparsable source must not fail the family load");
+        let good_nodes = load
+            .results
+            .get("GOOD-MIB")
+            .expect("the good module keeps its family result");
+        assert!(
+            good_nodes
+                .0
+                .iter()
+                .any(|n| n.name == "goodThing" && !n.oid.is_empty()),
+            "goodThing must resolve with the family, got {:?}",
+            good_nodes.0
+        );
     }
 }
