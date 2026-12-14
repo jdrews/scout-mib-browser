@@ -114,7 +114,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "{}\t{}\t{}\t{}",
             b.oid,
             type_label(&b.value),
-            display.replace(['\t', '\n'], " "),
+            // Escape every control char: OctetString values ending in \r
+            // (0x0d) would split a row, and the TSV parser drops short rows.
+            display
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect::<String>(),
             hexval
         )?;
     }
