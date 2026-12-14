@@ -335,7 +335,9 @@ impl FallbackExtractor {
         let mut nodes = Self::nodes_from_blocks(&blocks, &mib_name, &tables, &symbols);
 
         // Strategy 2: Extract explicit OID assignments (e.g., `name ::= { parent num }`).
-        nodes.extend(Self::extract_oid_assignments(&content, &mib_name));
+        nodes.extend(Self::nodes_from_assignments(
+            &content, &mib_name, &blocks, &symbols,
+        ));
 
         info!(
             "Fallback extracted {} nodes ({} tables) from {}",
@@ -410,7 +412,6 @@ impl FallbackExtractor {
     }
 
     /// Who a `::= { parent N }` at `assign_at` belongs to, judged by the
-    /// Who a `::= { parent N }` at `assign_at` belongs to, judged by the
     /// text preceding it on its line (and, for the wrapped form, the line
     /// above). A block's own assignment sits at the line start after clause
     /// text, and may repeat the block's name (`foo ::= { parent N }` is a
@@ -428,10 +429,7 @@ impl FallbackExtractor {
         assign_at: usize,
         block_name: &str,
     ) -> AssignmentOwner {
-        let line_start = content[..assign_at]
-            .rfind('\n')
-            .map(|i| i + 1)
-            .unwrap_or(0);
+        let line_start = content[..assign_at].rfind('\n').map(|i| i + 1).unwrap_or(0);
         let prefix = &content[line_start..assign_at];
         let is_name = |t: &str| {
             !t.is_empty()
@@ -738,6 +736,15 @@ impl FallbackExtractor {
         Self::nodes_from_blocks(&blocks, mib_name, &tables, &symbols)
     }
 
+    /// Extracts OID assignments (test-facing convenience; the production
+    /// path reuses the blocks and symbols built by `extract_from_file`).
+    #[cfg(test)]
+    fn extract_oid_assignments(content: &str, mib_name: &str) -> Vec<MibNode> {
+        let blocks = Self::parse_object_type_blocks(content);
+        let symbols = FileSymbols::from_content(content, &blocks);
+        Self::nodes_from_assignments(content, mib_name, &blocks, &symbols)
+    }
+
     /// Detects the MIB module name from file content.
     fn detect_module_name(content: &str) -> String {
         super::detect_module_name(content)
@@ -778,10 +785,15 @@ impl FallbackExtractor {
         out
     }
 
-    /// Extracts explicit OID assignments like `name ::= { parent num }`.
-    fn extract_oid_assignments(content: &str, mib_name: &str) -> Vec<MibNode> {
-        let blocks = Self::parse_object_type_blocks(content);
-        let symbols = FileSymbols::from_content(content, &blocks);
+    /// Extracts explicit OID assignments like `name ::= { parent num }`,
+    /// reusing the caller's blocks and symbol table (one block scan and one
+    /// symbol-table build per file, not per strategy).
+    fn nodes_from_assignments(
+        content: &str,
+        mib_name: &str,
+        blocks: &[ObjectTypeBlock],
+        symbols: &FileSymbols,
+    ) -> Vec<MibNode> {
         let mut nodes = Vec::new();
 
         for captures in oid_assignment_re().captures_iter(content) {
