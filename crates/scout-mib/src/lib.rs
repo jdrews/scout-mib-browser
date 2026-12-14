@@ -52,8 +52,29 @@ pub use loader::{FamilyLoad, MibRsLoader, UnresolvedRef};
 
 static MODULE_NAME_RE: OnceLock<regex::Regex> = OnceLock::new();
 fn module_name_re() -> &'static regex::Regex {
-    MODULE_NAME_RE
-        .get_or_init(|| regex::Regex::new(r"(?i)\b([A-Za-z0-9_-]+)\s+DEFINITIONS\s*::=").unwrap())
+    MODULE_NAME_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\b([A-Za-z][A-Za-z0-9_-]*)\s+DEFINITIONS\s*::=").unwrap()
+    })
+}
+
+/// Strips SMI comments (`--` through end of line) for header detection.
+///
+/// Vendor MIBs split the module name and `DEFINITIONS` across lines with
+/// comment lines between (`NAME\n--REVISION 0.01\n\nDEFINITIONS ::=`), and
+/// the bare regex then captures a comment token — a revision year, an
+/// `agent` word, a `ComMibError` function name — as the module name. A
+/// bogus name poisons the load: mib-rs requests it, never finds the parsed
+/// module, and fails the entire module family pass.
+fn strip_smi_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        match line.find("--") {
+            Some(i) => out.push_str(&line[..i]),
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
 }
 
 pub fn detect_module_name(content: &str) -> String {
@@ -63,11 +84,16 @@ pub fn detect_module_name(content: &str) -> String {
 /// Detects the MIB module name from file content, preserving the original
 /// case as written in the `DEFINITIONS` header.
 ///
+/// Comments are stripped before matching, and the captured name must start
+/// with a letter (an SMI identifier rule), so tokens inside comments —
+/// years, prose, macro names — are never returned as a module name.
+///
 /// Use this (rather than [`detect_module_name`]) when the name is passed to
 /// mib-rs, which matches module names case-sensitively against the parsed
 /// source.
 pub fn detect_module_name_original(content: &str) -> String {
-    if let Some(captures) = module_name_re().captures(content) {
+    let header = strip_smi_comments(content);
+    if let Some(captures) = module_name_re().captures(&header) {
         if let Some(name_match) = captures.get(1) {
             return name_match.as_str().to_string();
         }
@@ -1782,7 +1808,16 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 }
 
 /// Checks whether a file appears to be a text file by reading the first 8KB
-/// and looking for null bytes or other binary indicators.
+/// and looking for null bytes and control-character density.
+///
+/// High-bit bytes (0x80–0xFF) are NOT treated as binary: they are ordinary
+/// text in UTF-8, Latin-1, windows-1252 and GBK. CJK vendor MIBs (bdcom,
+/// fscom, maipu, raisecom, ruijie, d-link DES7200, nec, eltex) carry dense
+/// Chinese comment headers where most of the first 8KB is high-bit bytes; a
+/// rule that counted them as non-text rejected the whole file before any
+/// parse, so it never even reached the regex fallback. Binary is signalled
+/// by null bytes and by control bytes (below 0x20, excluding tab/newline/
+/// carriage-return), which real text MIBs do not contain in quantity.
 fn is_text_file(path: &Path) -> bool {
     use std::io::Read;
 
@@ -1814,13 +1849,16 @@ fn is_text_file(path: &Path) -> bool {
         return false;
     }
 
-    // Check that most bytes are printable ASCII or common whitespace.
+    // Control bytes (below 0x20, excluding tab/newline/CR) are the binary
+    // signal. High-bit bytes are valid text in UTF-8/Latin-1/GBK and must
+    // not count here, or CJK vendor MIBs are rejected as binary (see the
+    // function doc).
     let non_text = chunk
         .iter()
-        .filter(|&&b| b > 127 || (b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t'))
+        .filter(|&&b| b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t')
         .count();
 
-    // Allow up to 5% non-text bytes (handles UTF-8 and minor encoding quirks).
+    // Allow up to 5% control bytes (handles minor encoding quirks).
     non_text * 100 / chunk.len() < 5
 }
 
@@ -1976,6 +2014,33 @@ END
             .find(|m| m.mib_name == "VENDOR-B-MIB")
             .expect("VENDOR-B-MIB tracked");
         assert!(!b.degraded, "a family-resolved module is not degraded");
+    }
+
+    #[test]
+    fn detect_module_name_ignores_comment_tokens() {
+        // Vendor exports split the module name and `DEFINITIONS` across
+        // lines with comments between. The bare regex then captured a
+        // comment token — a revision year, a prose word, a macro name —
+        // as the module name, and the bogus name failed the per-file load
+        // and poisoned the whole family pass (Observium corpus: cisco,
+        // dell, seagate, ribbon, nortel, vertiv).
+        let year = "CISCO-SIBU-MIB\n--REVISION 0.01\n\nDEFINITIONS ::= BEGIN\nEND\n";
+        assert_eq!(detect_module_name_original(year), "CISCO-SIBU-MIB");
+
+        let prose = "-- MIB definition for snmpv1 agent\n\n    DEFINITIONS ::= BEGIN\nEND\n";
+        assert_eq!(detect_module_name_original(prose), "");
+
+        let macro_ = "    SONUS-SMI\n--NEXT_FUNC  ComMibError\n\n    DEFINITIONS ::= BEGIN\nEND\n";
+        assert_eq!(detect_module_name_original(macro_), "SONUS-SMI");
+
+        // A commented-out header must not beat the real one.
+        let commented = "--  VEC-MIBvX DEFINITIONS ::=\nVEC-MIB DEFINITIONS ::= BEGIN\nEND\n";
+        assert_eq!(detect_module_name_original(commented), "VEC-MIB");
+
+        // The plain header still works, and case is preserved.
+        let plain = "SNMPv2-SMI DEFINITIONS ::= BEGIN\nEND\n";
+        assert_eq!(detect_module_name_original(plain), "SNMPv2-SMI");
+        assert_eq!(detect_module_name(plain), "SNMPV2-SMI");
     }
 
     #[test]
@@ -2249,6 +2314,29 @@ END
         let tmp = std::env::temp_dir().join("scout_mib_test_txt");
         std::fs::write(&tmp, "MY-MIB DEFINITIONS ::= BEGIN\nEND\n").unwrap();
         assert!(is_text_file(&tmp));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn is_text_file_accepts_high_bit_text() {
+        // GBK-encoded Chinese comment headers (bdcom, maipu, raisecom…):
+        // every character is two high-bit bytes, so the first 8KB is far
+        // more than 5% high-bit. Counting high-bit bytes as non-text made
+        // the binary sniff reject these files before any parse.
+        let tmp = std::env::temp_dir().join("scout_mib_test_gbk");
+        let mut content =
+            String::from("-- \u{4e2d}\u{56fd}\u{516c}\u{53f8} MIB \u{6ce8}\u{91ca}\n");
+        content = content.repeat(600);
+        content.push_str("X-MIB DEFINITIONS ::= BEGIN\nEND\n");
+        std::fs::write(&tmp, content.as_bytes()).unwrap();
+        assert!(is_text_file(&tmp), "UTF-8/CJK text must pass the sniff");
+        let _ = std::fs::remove_file(&tmp);
+
+        // Raw GBK bytes (invalid UTF-8, windows-1252-decoded by the reader).
+        let tmp = std::env::temp_dir().join("scout_mib_test_gbk_raw");
+        let content: Vec<u8> = (0..8192u32).map(|i| 0x80 + (i % 128) as u8).collect();
+        std::fs::write(&tmp, &content).unwrap();
+        assert!(is_text_file(&tmp), "high-bit bytes alone are not binary");
         let _ = std::fs::remove_file(&tmp);
     }
 
