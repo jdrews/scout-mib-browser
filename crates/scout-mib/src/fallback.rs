@@ -27,11 +27,25 @@ fn index_clause_re() -> &'static regex::Regex {
 struct ObjectTypeBlock {
     name: String,
     body: String,
-    /// Byte range `[header start, terminating `::=` start)` in the source
-    /// content. Used to attribute `::= { parent N }` matches to the block
-    /// that contains them.
+    /// Byte range `[header start, end)` in the source content. Used to
+    /// attribute `::= { parent N }` matches to the block that contains
+    /// them. Ends at the block's own `::=` start, or — when the block has
+    /// no `::=` of its own — at the name start of the first plain
+    /// assignment after it, so that assignment is never inside the range.
+    /// `FileSymbols` and the assignment pass both compare against this
+    /// boundary.
     start: usize,
     end: usize,
+}
+
+/// Owner of a `::= { parent N }` occurrence seen from inside an
+/// OBJECT-TYPE block's range.
+enum AssignmentOwner {
+    /// The block's own terminating assignment.
+    Block,
+    /// A plain assignment (`name [OBJECT IDENTIFIER] ::= { … }`); `name_start`
+    /// is the offset of its name — the assignment's, not the block's.
+    Plain { name_start: usize },
 }
 
 static OID_ASSIGNMENT_RE: OnceLock<regex::Regex> = OnceLock::new();
@@ -321,7 +335,9 @@ impl FallbackExtractor {
         let mut nodes = Self::nodes_from_blocks(&blocks, &mib_name, &tables, &symbols);
 
         // Strategy 2: Extract explicit OID assignments (e.g., `name ::= { parent num }`).
-        nodes.extend(Self::extract_oid_assignments(&content, &mib_name));
+        nodes.extend(Self::nodes_from_assignments(
+            &content, &mib_name, &blocks, &symbols,
+        ));
 
         info!(
             "Fallback extracted {} nodes ({} tables) from {}",
@@ -360,14 +376,29 @@ impl FallbackExtractor {
                 .and_then(|c| c.get(0))
                 .map(|m| m.start())
                 .unwrap_or(content.len());
-            // The block's own `::= { parent N }` terminates it: the body
-            // keeps that assignment (its OID lives there), but attribution
-            // ends at the `::=` — a plain OID assignment written after the
-            // block is the assignment's own, not the block's.
-            let terminating = oid_from_assignment_re()
-                .find(&content[body_start..text_end])
-                .map(|m| (body_start + m.start(), body_start + m.end()));
-            let (range_end, body_end) = terminating.unwrap_or((text_end, text_end));
+            // The first `::= { parent N }` in range decides the block's end.
+            // The block's own assignment terminates it: the body keeps that
+            // assignment (its OID lives there), and attribution ends at the
+            // `::=`. A plain OID assignment ends it at the assignment's
+            // name — a truncated block (no `::=` of its own) stops there
+            // instead of running past the assignment and swallowing it, and
+            // any `::=` after the assignment belongs to what follows, not
+            // to the block.
+            let (range_end, body_end) = oid_from_assignment_re()
+                .find_iter(&content[body_start..text_end])
+                .map(|m| {
+                    (
+                        body_start + m.start(),
+                        body_start + m.end(),
+                        Self::classify_assignment_owner(content, body_start + m.start(), &name),
+                    )
+                })
+                .next()
+                .map(|(start, end, owner)| match owner {
+                    AssignmentOwner::Block => (start, end),
+                    AssignmentOwner::Plain { name_start } => (name_start, name_start),
+                })
+                .unwrap_or((text_end, text_end));
 
             blocks.push(ObjectTypeBlock {
                 name,
@@ -378,6 +409,108 @@ impl FallbackExtractor {
         }
 
         blocks
+    }
+
+    /// Who a `::= { parent N }` at `assign_at` belongs to, judged by the
+    /// text preceding it on its line (and, for the wrapped form, the line
+    /// above). A block's own assignment sits at the line start after clause
+    /// text, and may repeat the block's name (`foo ::= { parent N }` is a
+    /// vendor idiom); a plain assignment carries its own name — the same
+    /// shapes `oid_assignment_re` captures: a bare name, plus the optional
+    /// `OBJECT IDENTIFIER` / `MODULE-IDENTITY` / `NOTIFICATION-TYPE`
+    /// keyword, on the `::=` line or the line above it. Anything else
+    /// (clause words like `STATUS current`, quoted text) stays with the
+    /// block — the conservative reading the terminator scan has always
+    /// used. Known limit: a plain assignment wrapped between the name and
+    /// its keyword (`name\n    OBJECT IDENTIFIER ::= { … }`) reads as the
+    /// block's.
+    fn classify_assignment_owner(
+        content: &str,
+        assign_at: usize,
+        block_name: &str,
+    ) -> AssignmentOwner {
+        let line_start = content[..assign_at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let prefix = &content[line_start..assign_at];
+        let is_name = |t: &str| {
+            !t.is_empty()
+                && t.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        };
+        // The name (with optional SMI keyword) that owns a `::=` line:
+        // `name`, `name MODULE-IDENTITY`, `name NOTIFICATION-TYPE`,
+        // `name OBJECT IDENTIFIER` — offset of the name, given the line
+        // starts at `offset`.
+        let owner_at_line_start = |line: &str, offset: usize| -> Option<usize> {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            let plain = match tokens.as_slice() {
+                [name] => is_name(name),
+                [name, kw] => {
+                    is_name(name)
+                        && (kw.eq_ignore_ascii_case("MODULE-IDENTITY")
+                            || kw.eq_ignore_ascii_case("NOTIFICATION-TYPE"))
+                }
+                [name, a, b] => {
+                    is_name(name)
+                        && a.eq_ignore_ascii_case("OBJECT")
+                        && b.eq_ignore_ascii_case("IDENTIFIER")
+                }
+                _ => false,
+            };
+            plain.then(|| offset + (line.len() - line.trim_start().len()))
+        };
+        // The bare name on the line above, for the keyword-wrapped form
+        // (`name MODULE-IDENTITY\n    ::= { … }`): the keyword ends the
+        // `::=` line's prefix, the name sits one line up.
+        let bare_name_above = || -> Option<usize> {
+            let before = content[..line_start].trim_end();
+            let start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let line = &content[start..before.len()];
+            let name = match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+                [name] if is_name(name) => *name,
+                _ => return None,
+            };
+            Some(start + line.find(name).unwrap_or(0))
+        };
+        let prefix_tokens: Vec<&str> = prefix.split_whitespace().collect();
+        if let Some(name_start) = owner_at_line_start(prefix, line_start) {
+            // A bare name on the `::=` line that repeats the block's own
+            // name is the block's assignment, not a plain one.
+            let repeated = matches!(prefix_tokens.as_slice(), [name]
+                if name.eq_ignore_ascii_case(block_name));
+            return if repeated {
+                AssignmentOwner::Block
+            } else {
+                AssignmentOwner::Plain { name_start }
+            };
+        }
+        if prefix_tokens.is_empty() {
+            // `::=` at the line start: the block's own assignment, unless
+            // the line above is a plain assignment header whose `::=` this
+            // is (the wrapped form).
+            let before = content[..line_start].trim_end();
+            let start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
+            if let Some(name_start) = owner_at_line_start(&content[start..before.len()], start) {
+                return AssignmentOwner::Plain { name_start };
+            }
+        } else {
+            // Keyword-only prefix (`MODULE-IDENTITY ::=`): the name is on
+            // the line above.
+            let keyword_prefix = match prefix_tokens.as_slice() {
+                [kw] => {
+                    kw.eq_ignore_ascii_case("MODULE-IDENTITY")
+                        || kw.eq_ignore_ascii_case("NOTIFICATION-TYPE")
+                }
+                [a, b] => a.eq_ignore_ascii_case("OBJECT") && b.eq_ignore_ascii_case("IDENTIFIER"),
+                _ => false,
+            };
+            if keyword_prefix {
+                if let Some(name_start) = bare_name_above() {
+                    return AssignmentOwner::Plain { name_start };
+                }
+            }
+        }
+        AssignmentOwner::Block
     }
 
     /// Best-effort table detection across OBJECT-TYPE blocks.
@@ -603,6 +736,15 @@ impl FallbackExtractor {
         Self::nodes_from_blocks(&blocks, mib_name, &tables, &symbols)
     }
 
+    /// Extracts OID assignments (test-facing convenience; the production
+    /// path reuses the blocks and symbols built by `extract_from_file`).
+    #[cfg(test)]
+    fn extract_oid_assignments(content: &str, mib_name: &str) -> Vec<MibNode> {
+        let blocks = Self::parse_object_type_blocks(content);
+        let symbols = FileSymbols::from_content(content, &blocks);
+        Self::nodes_from_assignments(content, mib_name, &blocks, &symbols)
+    }
+
     /// Detects the MIB module name from file content.
     fn detect_module_name(content: &str) -> String {
         super::detect_module_name(content)
@@ -643,10 +785,15 @@ impl FallbackExtractor {
         out
     }
 
-    /// Extracts explicit OID assignments like `name ::= { parent num }`.
-    fn extract_oid_assignments(content: &str, mib_name: &str) -> Vec<MibNode> {
-        let blocks = Self::parse_object_type_blocks(content);
-        let symbols = FileSymbols::from_content(content, &blocks);
+    /// Extracts explicit OID assignments like `name ::= { parent num }`,
+    /// reusing the caller's blocks and symbol table (one block scan and one
+    /// symbol-table build per file, not per strategy).
+    fn nodes_from_assignments(
+        content: &str,
+        mib_name: &str,
+        blocks: &[ObjectTypeBlock],
+        symbols: &FileSymbols,
+    ) -> Vec<MibNode> {
         let mut nodes = Vec::new();
 
         for captures in oid_assignment_re().captures_iter(content) {
@@ -743,6 +890,26 @@ impl FallbackExtractor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Extracts through the production seam (`extract_from_file`) from a
+    /// uniquely named temp file, cleaned up on the spot.
+    fn nodes_from_mib_file(name: &str, content: &str) -> (Vec<MibNode>, Vec<TableInfo>) {
+        let dir = std::env::temp_dir().join(format!(
+            "scout_fallback_{}_{}",
+            name.to_lowercase(),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{}.txt", name));
+        std::fs::write(&path, content).unwrap();
+        let mut extractor = FallbackExtractor::new();
+        let out = extractor
+            .extract_from_file(&path)
+            .expect("fallback extraction");
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
 
     #[test]
     fn extract_object_type_basic() {
@@ -1149,6 +1316,177 @@ END
             "the real assignment must not be skipped because the name was \
              mentioned in an OBJECT-TYPE description"
         );
+    }
+
+    #[test]
+    fn plain_assignment_after_truncated_block_keeps_its_oid() {
+        // A truncated OBJECT-TYPE block (no `::=` of its own) ran to the next
+        // header, so the plain assignment below it fell inside the block's
+        // range: the loose capture pass skipped it, the block pass attributed
+        // its `::=` to the block, and the assignment node vanished — the
+        // truncated block stole the OID.
+        let text = r#"TRUNC-MIB DEFINITIONS ::= BEGIN
+IMPORTS OBJECT-TYPE, Integer32, enterprises FROM SNMPv2-SMI;
+
+vendorMib OBJECT IDENTIFIER ::= { enterprises 99993 }
+
+truncatedBlock OBJECT-TYPE
+    SYNTAX Integer32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Never gets its own ::=."
+
+plainName OBJECT IDENTIFIER ::= { vendorMib 7 }
+
+nextBlock OBJECT-TYPE
+    SYNTAX Integer32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Marks the next header: the truncated block ran to here."
+    ::= { vendorMib 9 }
+
+END
+"#;
+        let (nodes, _tables) = nodes_from_mib_file("TRUNC-MIB", text);
+
+        let plain = nodes
+            .iter()
+            .find(|n| n.name == "plainName")
+            .expect("the plain assignment after a truncated block is extracted");
+        assert_eq!(
+            plain.oid, "1.3.6.1.4.1.99993.7",
+            "the assignment keeps its own name and parent"
+        );
+
+        let truncated = nodes
+            .iter()
+            .find(|n| n.name == "truncatedBlock")
+            .expect("truncatedBlock node");
+        assert_eq!(
+            truncated.oid, ".fallback.truncatedBlock",
+            "the truncated block has no assignment of its own — it must not \
+             steal the plain assignment's OID"
+        );
+        assert_eq!(
+            truncated.status.as_deref(),
+            Some("current"),
+            "the block keeps its own clauses"
+        );
+
+        let next = nodes
+            .iter()
+            .find(|n| n.name == "nextBlock")
+            .expect("nextBlock node");
+        assert_eq!(next.oid, "1.3.6.1.4.1.99993.9");
+    }
+
+    #[test]
+    fn terminator_repeating_the_block_name_stays_with_the_block() {
+        // Some vendor MIBs write the block's own assignment with the object
+        // name repeated (`foo ::= { parent N }`). That `::=` is the block's,
+        // not a plain assignment: the block must keep one node with its OID,
+        // not split into a placeholder plus a captured assignment.
+        let text = r#"REPEAT-MIB DEFINITIONS ::= BEGIN
+IMPORTS OBJECT-TYPE, Integer32, enterprises FROM SNMPv2-SMI;
+
+vendorMib OBJECT IDENTIFIER ::= { enterprises 99993 }
+
+foo OBJECT-TYPE
+    SYNTAX Integer32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Repeats its own name on the assignment line."
+    foo ::= { vendorMib 1 }
+
+END
+"#;
+        let (nodes, _tables) = nodes_from_mib_file("REPEAT-MIB", text);
+        let foos: Vec<_> = nodes.iter().filter(|n| n.name == "foo").collect();
+        assert_eq!(
+            foos.len(),
+            1,
+            "the repeated name must not split foo into two nodes"
+        );
+        assert_eq!(
+            foos[0].oid, "1.3.6.1.4.1.99993.1",
+            "the block keeps its own assignment — a placeholder means the \
+             terminator was misread as a plain assignment"
+        );
+    }
+
+    #[test]
+    fn wrapped_plain_assignment_after_truncated_block_keeps_its_oid() {
+        // The same truncated-block fix for the wrapped form, where the
+        // `::=` sits on its own line under the assignment's name: the
+        // name's line (with its SMI keyword) makes the `::=` the
+        // assignment's, not the block's.
+        let text = r#"WRAP-MIB DEFINITIONS ::= BEGIN
+IMPORTS OBJECT-TYPE, Integer32, enterprises FROM SNMPv2-SMI;
+
+vendorMib OBJECT IDENTIFIER ::= { enterprises 99993 }
+
+truncatedBlock OBJECT-TYPE
+    SYNTAX Integer32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Never gets its own ::=."
+
+plainName OBJECT IDENTIFIER
+    ::= { vendorMib 7 }
+
+END
+"#;
+        let (nodes, _tables) = nodes_from_mib_file("WRAP-MIB", text);
+        let plain = nodes
+            .iter()
+            .find(|n| n.name == "plainName")
+            .expect("the wrapped assignment after a truncated block is extracted");
+        assert_eq!(plain.oid, "1.3.6.1.4.1.99993.7");
+        let truncated = nodes
+            .iter()
+            .find(|n| n.name == "truncatedBlock")
+            .expect("truncatedBlock node");
+        assert_eq!(truncated.oid, ".fallback.truncatedBlock");
+    }
+
+    #[test]
+    fn first_plain_assignment_ends_a_truncated_block() {
+        // After the plain assignment, a line-start `::=` follows (the
+        // MODULE-IDENTITY layout this crate's fixtures use). Attribution
+        // ends at the first plain assignment — a later `::=` belongs to
+        // what follows the assignment, never to the truncated block.
+        let text = r#"ORDER-MIB DEFINITIONS ::= BEGIN
+IMPORTS OBJECT-TYPE, Integer32, enterprises FROM SNMPv2-SMI;
+
+truncatedBlock OBJECT-TYPE
+    SYNTAX Integer32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Never gets its own ::=."
+
+plainName OBJECT IDENTIFIER ::= { enterprises 99993 }
+
+otherRoot MODULE-IDENTITY
+    ::= { enterprises 555 }
+
+END
+"#;
+        let (nodes, _tables) = nodes_from_mib_file("ORDER-MIB", text);
+        let plain = nodes
+            .iter()
+            .find(|n| n.name == "plainName")
+            .expect("the plain assignment is not swallowed by the later `::=`");
+        assert_eq!(plain.oid, "1.3.6.1.4.1.99993");
+        let truncated = nodes
+            .iter()
+            .find(|n| n.name == "truncatedBlock")
+            .expect("truncatedBlock node");
+        assert_eq!(truncated.oid, ".fallback.truncatedBlock");
+        let other = nodes
+            .iter()
+            .find(|n| n.name == "otherRoot")
+            .expect("otherRoot node");
+        assert_eq!(other.oid, "1.3.6.1.4.1.555");
     }
 
     #[test]

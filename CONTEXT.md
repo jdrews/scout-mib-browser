@@ -78,6 +78,10 @@ _Avoid_: Run, fire, query (too generic)
 The set of MIB modules present in the current load scope (configured directories plus explicit files), loaded together as one source set so cross-module `IMPORTS` can resolve. Runs when the file set changes; its results take precedence over the per-file loads.
 _Avoid_: MIB set, bundle
 
+**Plain assignment**:
+An OID assignment that carries its own name on the `::=` line — `name [OBJECT IDENTIFIER] ::= { parent N }` — as opposed to a block's assignment, whose name is the OBJECT-TYPE header. A plain assignment after a truncated OBJECT-TYPE block is its own: the block's attribution ends at its name.
+_Avoid_: bare assignment, loose assignment (the capture pass is a mechanism, not the term)
+
 **Unresolved node**:
 A fallback-extracted node whose OID chain never reaches a known root. Grouped under one per-MIB "unresolved" tree node: visible and name-searchable, never queryable.
 _Avoid_: placeholder (reserved for the internal `.unknown.…`/`.fallback.…` OID form), orphan
