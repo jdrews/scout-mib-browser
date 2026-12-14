@@ -51,6 +51,11 @@ struct MockServerInner {
     /// agent that answers GetNext with the OID it was asked about, which must
     /// not spin a walk forever.
     stuck_walk: bool,
+    /// When set, GetBulk responses carry at most this many data varbinds and
+    /// pad the remaining repetitions with EndOfMibView — simulates agents
+    /// that cap response size and pad the response tail (RFC 3416 4.2.3)
+    /// while more data remains, which a walk must not read as end-of-MIB.
+    bulk_pad: Option<u32>,
     /// Total requests received (one per SNMP datagram).
     request_count: usize,
     /// Number of distinct walk chains observed. A chain starts at the first
@@ -80,6 +85,7 @@ impl MockSnmpServer {
             set_error: None,
             walk_error: None,
             stuck_walk: false,
+            bulk_pad: None,
             request_count: 0,
             walk_chains: 0,
             last_request_oid: None,
@@ -124,6 +130,14 @@ impl MockSnmpServer {
     /// instead of advancing — simulates a non-progressing agent.
     pub fn set_stuck_walk(&self, on: bool) {
         self.inner.lock().unwrap().stuck_walk = on;
+    }
+
+    /// Caps GetBulk responses at `data_limit` data varbinds, padding the
+    /// remaining repetitions with EndOfMibView — simulates agents that cap
+    /// response size (e.g. snmpsim serving a large recording) and must not
+    /// truncate a walk at the padding.
+    pub fn set_bulk_padding(&self, data_limit: u32) {
+        self.inner.lock().unwrap().bulk_pad = Some(data_limit);
     }
 
     /// Total number of request datagrams received.
@@ -240,12 +254,21 @@ impl MockSnmpServer {
 
             return match parsed.msg_type {
                 MessageType::Get => Self::build_get_response(&parsed, &state.data),
-                MessageType::GetNext | MessageType::GetBulk => Self::build_getnext_response(
+                MessageType::GetNext => Self::build_getnext_response(
                     &parsed,
                     &state.data,
                     &state.walk_error,
                     state.stuck_walk,
                 ),
+                MessageType::GetBulk => match state.bulk_pad {
+                    Some(limit) => Self::build_bulk_padded_response(&parsed, &state.data, limit),
+                    None => Self::build_getnext_response(
+                        &parsed,
+                        &state.data,
+                        &state.walk_error,
+                        state.stuck_walk,
+                    ),
+                },
                 MessageType::Set => match state.set_error {
                     Some((status, index)) => {
                         Self::build_response_pdu_with(&parsed, b"", status, index)
@@ -286,6 +309,17 @@ impl MockSnmpServer {
         let mut result = vec![0x02, bytes.len() as u8];
         result.extend_from_slice(&bytes);
         result
+    }
+
+    /// Decodes a BER INTEGER content octet range as an unsigned big-endian
+    /// value (saturating). Only used for request fields like
+    /// max-repetitions, which are always non-negative.
+    fn ber_uint_value(bytes: &[u8]) -> u32 {
+        let mut v: u32 = 0;
+        for b in bytes {
+            v = v.saturating_mul(256).saturating_add(*b as u32);
+        }
+        v
     }
 
     /// Encodes a value as BER OCTET STRING.
@@ -401,10 +435,14 @@ impl MockSnmpServer {
 
         // BulkPDU is { request-id, non-repeaters, max-repetitions, varbinds };
         // every other PDU is { request-id, error-status, error-index, varbinds }.
-        for _ in 0..2 {
-            let (tag, _, e) = inner.tlv()?;
+        let mut max_repetitions = 0u32;
+        for i in 0..2 {
+            let (tag, s, e) = inner.tlv()?;
             if tag != 0x02 {
                 return None;
+            }
+            if msg_type == MessageType::GetBulk && i == 1 {
+                max_repetitions = Self::ber_uint_value(&pdu[s..e]);
             }
             inner.seek(e);
         }
@@ -456,6 +494,7 @@ impl MockSnmpServer {
             request_id,
             community,
             oids,
+            max_repetitions,
         })
     }
 
@@ -561,6 +600,46 @@ impl MockSnmpServer {
             Some((status, index)) => Self::build_response_pdu_with(parsed, b"", status, index),
             None => Self::build_response_pdu(parsed, &varbinds.concat()),
         }
+    }
+
+    /// Builds a GetBulk response with at most `data_limit` data varbinds,
+    /// padding the remaining repetitions up to `max-repetitions` with
+    /// EndOfMibView varbinds — the response-size-capped agent of
+    /// RFC 3416 4.2.3. A conforming walk must resume from the last data
+    /// OID, not terminate at the padding.
+    fn build_bulk_padded_response(
+        parsed: &ParsedRequest,
+        data: &HashMap<String, Vec<u8>>,
+        data_limit: u32,
+    ) -> Vec<u8> {
+        let reps = parsed.max_repetitions.max(1) as usize;
+        let limit = data_limit as usize;
+        let mut cur = parsed
+            .oids
+            .first()
+            .map(|(o, _)| o.clone())
+            .unwrap_or_default();
+        let mut varbinds = Vec::new();
+        for i in 0..reps {
+            let next = match Self::find_next_oid(&cur, data) {
+                Some(pair) if i < limit => Some(pair),
+                _ => None,
+            };
+            match next {
+                Some((next_oid, value)) => {
+                    let oid_ber = Self::ber_oid_from_string(&next_oid);
+                    let vb_data = [&oid_ber[..], value.as_slice()].concat();
+                    varbinds.push(Self::tlv(0x30, &vb_data));
+                    cur = next_oid;
+                }
+                None => {
+                    let oid_ber = Self::ber_oid_from_string(&cur);
+                    let vb_data = [&oid_ber[..], &[TAG_END_OF_MIB_VIEW, 0x00]].concat();
+                    varbinds.push(Self::tlv(0x30, &vb_data));
+                }
+            }
+        }
+        Self::build_response_pdu(parsed, &varbinds.concat())
     }
 
     /// Builds a Set response echoing back the set values.
@@ -691,6 +770,8 @@ struct ParsedRequest {
     community: Vec<u8>,
     /// Requested OIDs; for Set, also carries the raw value TLV per varbind.
     oids: Vec<(String, Option<Vec<u8>>)>,
+    /// GetBulk max-repetitions (0 for other request types).
+    max_repetitions: u32,
 }
 
 /// Minimal BER TLV cursor over a byte slice.

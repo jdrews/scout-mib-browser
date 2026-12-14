@@ -21,6 +21,7 @@ mock = []
 [dev-dependencies]
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Cargo has no dev-only features: the self-reference turns `mock` on for this
 # crate's integration tests without making it a default feature.
 scout-snmp = { path = ".", features = ["mock"] }

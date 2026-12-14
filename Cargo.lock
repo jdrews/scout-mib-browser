@@ -3909,6 +3909,7 @@ dependencies = [
  "snmp2",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -4234,8 +4235,9 @@ dependencies = [
 
 [[package]]
 name = "snmp2"
-version = "0.5.2"
-source = "git+https://github.com/jdrews/snmp2?branch=fix%2Fv3-noauthnopriv-des-padding#fc26a0948a64c2ffcfc0119cb324f9e19c0a0e6a"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6fdb5fe8bca010de3e115b5bc079de1360bfd8257aae90c66979326eecee97a"
 dependencies = [
  "aes",
  "asn1-rs",
